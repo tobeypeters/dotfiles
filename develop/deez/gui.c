@@ -197,6 +197,28 @@ void gui_draw_full_position_indicator(SDL_Renderer *r, int stat_x, int stat_w, f
     gui_draw_position_trackbar(r, tx, tw, gui_pos_origin_y(STAT_Y), progress);
 }
 
+float gui_mini_pos_from_mouse(int mx) {
+    int usable = MINI_TRACKBAR_W - PROG_GRIP_W;
+    if (usable < 1) usable = 1;
+    int rel = mx - MINI_TRACKBAR_X - PROG_GRIP_W / 2;
+    float p = (float)rel / (float)usable;
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    return p;
+}
+
+float gui_full_pos_from_mouse(int stat_x, int stat_w, int mx) {
+    int tx, tw;
+    gui_pos_track_bounds(stat_x, stat_w, &tx, &tw);
+    int usable = tw - PROG_GRIP_W;
+    if (usable < 1) usable = 1;
+    int rel = mx - tx - PROG_GRIP_W / 2;
+    float p = (float)rel / (float)usable;
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    return p;
+}
+
 static void draw_icon_play(SDL_Renderer *r, int cx, int cy, int size, SDL_Color c) {
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, 255);
     int half = size / 2;
@@ -400,7 +422,7 @@ static void draw_full_transport(SDL_Renderer *r, const PlayerState *ps) {
 int gui_mini_hit_load(int x, int y)      { return is_hover(x, y, 10, 24, 150, 30); }
 int gui_mini_hit_playlist(int x, int y)  { return is_hover(x, y, 10, 54, 150, 30); }
 int gui_mini_hit_quit(int x, int y)      { return is_hover(x, y, 10, 84, 150, 30); }
-int gui_mini_hit_file_menu(int x, int y) { return is_hover(x, y, MENU_FILE_X, 0, MENU_FILE_W, MENU_H); }
+int gui_mini_hit_file_menu(int x, int y) { return is_hover(x, y, MENU_FILE_X, 0, MENU_FILE_W, MENU_BAR_H); }
 int gui_mini_hit_position_trackbar(int x, int y) {
     return is_hover(x, y, MINI_TRACKBAR_X, MINI_TRACKBAR_Y, MINI_TRACKBAR_W, PROG_GRIP_H);
 }
@@ -430,43 +452,59 @@ static void draw_menu_icon(SDL_Renderer *r, const PlayerState *ps) {
     SDL_RenderCopy(r, ps->icon_tex, NULL, &dst);
 }
 
-/* Menu bar with hover highlight that does not cover the icon. */
+/* Draws the two-box menu strip:
+   - left:  ICON_BOX_W × ICON_BOX_H, dark background, icon centered
+   - right: menu box, MENU_H tall, vertically centered against the icon box,
+            with the File / Info / Mini items and their hover highlights. */
 static void draw_menu_bar(SDL_Renderer *r, const PlayerState *ps, int bar_w) {
+    /* Icon box: full height of the strip, same background as the menu box. */
     SDL_SetRenderDrawColor(r, COL_MENU_BG.r, COL_MENU_BG.g, COL_MENU_BG.b, 255);
-    SDL_Rect mbar = {0, 0, bar_w, MENU_H};
-    SDL_RenderFillRect(r, &mbar);
-
+    SDL_Rect ibox = {0, 0, ICON_BOX_W, ICON_BOX_H};
+    SDL_RenderFillRect(r, &ibox);
+    draw_bevel(r, 0, 0, ICON_BOX_W, ICON_BOX_H, 0);
     draw_menu_icon(r, ps);
 
-    if (is_hover(mouse_x, mouse_y, MENU_FILE_X, 0, MENU_FILE_W, MENU_H) || menu_open == 1) {
-        SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
-        SDL_Rect h = {MENU_FILE_X, 0, MENU_FILE_W, MENU_H};
-        SDL_RenderFillRect(r, &h);
-    }
-    draw_text(r, MENU_FILE_X + 4, 8, "File (M)", COL_TEXT_WHITE);
+    /* Menu box: starts at ICON_BOX_W, height MENU_H, flush with the top. */
+    int mbox_y = 0;
+    int mbox_w = bar_w - ICON_BOX_W;
+    if (mbox_w < 0) mbox_w = 0;
+    SDL_SetRenderDrawColor(r, COL_MENU_BG.r, COL_MENU_BG.g, COL_MENU_BG.b, 255);
+    SDL_Rect mbox = {ICON_BOX_W, mbox_y, mbox_w, MENU_H};
+    SDL_RenderFillRect(r, &mbox);
+    draw_bevel(r, ICON_BOX_W, mbox_y, mbox_w, MENU_H, 0);
 
-    if (is_hover(mouse_x, mouse_y, MENU_INFO_X, 0, MENU_INFO_W, MENU_H) || menu_open == 2) {
-        SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
-        SDL_Rect h = {MENU_INFO_X, 0, MENU_INFO_W, MENU_H};
-        SDL_RenderFillRect(r, &h);
-    }
-    draw_text(r, MENU_INFO_X + 4, 8, "Info (I)", COL_TEXT_WHITE);
+    int text_y = mbox_y + (MENU_H - 8) / 2;
 
-    if (is_hover(mouse_x, mouse_y, MENU_MINI_X, 0, MENU_MINI_W, MENU_H)) {
+    if (is_hover(mouse_x, mouse_y, MENU_FILE_X, mbox_y, MENU_FILE_W, MENU_H) || menu_open == 1) {
         SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
-        SDL_Rect h = {MENU_MINI_X, 0, MENU_MINI_W, MENU_H};
+        SDL_Rect h = {MENU_FILE_X, mbox_y, MENU_FILE_W, MENU_H};
         SDL_RenderFillRect(r, &h);
     }
-    draw_text(r, MENU_MINI_X + 4, 8, "Mini (Tab)", COL_TEXT_WHITE);
+    draw_text(r, MENU_FILE_X + 4, text_y, "File (M)", COL_TEXT_WHITE);
+
+    if (is_hover(mouse_x, mouse_y, MENU_INFO_X, mbox_y, MENU_INFO_W, MENU_H) || menu_open == 2) {
+        SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
+        SDL_Rect h = {MENU_INFO_X, mbox_y, MENU_INFO_W, MENU_H};
+        SDL_RenderFillRect(r, &h);
+    }
+    draw_text(r, MENU_INFO_X + 4, text_y, "Info (I)", COL_TEXT_WHITE);
+
+    if (is_hover(mouse_x, mouse_y, MENU_MINI_X, mbox_y, MENU_MINI_W, MENU_H)) {
+        SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
+        SDL_Rect h = {MENU_MINI_X, mbox_y, MENU_MINI_W, MENU_H};
+        SDL_RenderFillRect(r, &h);
+    }
+    draw_text(r, MENU_MINI_X + 4, text_y, "Mini (Tab)", COL_TEXT_WHITE);
 }
 
 static void draw_file_menu_popup(SDL_Renderer *r) {
-    SDL_Rect drop = {MENU_FILE_X, MENU_H, 150, 90};
+    /* Anchor popup to the bottom of the whole strip. */
+    SDL_Rect drop = {MENU_FILE_X, MENU_BAR_H, 150, 90};
     SDL_SetRenderDrawColor(r, COL_PANEL.r, COL_PANEL.g, COL_PANEL.b, 255);
     SDL_RenderFillRect(r, &drop);
     draw_bevel(r, drop.x, drop.y, drop.w, drop.h, 0);
 
-    int y0 = MENU_H + 4;
+    int y0 = drop.y + 4;
     if (is_hover(mouse_x, mouse_y, drop.x + 1, y0 + 1, drop.w - 2, 28)) {
         SDL_SetRenderDrawColor(r, COL_MENU_HOVER.r, COL_MENU_HOVER.g, COL_MENU_HOVER.b, 255);
         SDL_Rect h = {drop.x + 1, y0 + 1, drop.w - 2, 28};
@@ -496,9 +534,9 @@ void gui_draw_mini_player(SDL_Renderer *r, const PlayerState *ps) {
     SDL_RenderClear(r);
 
     draw_menu_bar(r, ps, MINI_W);
-    draw_text(r, MENU_MINI_X + 4, 8, "Mini (Tab)", COL_TEXT_DIM);
+    /* No separate "Mini (Tab)" free-floating text — it's already in the box. */
 
-    int sx = MINI_PAD, sy = MENU_H + MINI_PAD;
+    int sx = MINI_PAD, sy = MENU_BAR_H + MINI_PAD;
     SDL_SetRenderDrawColor(r, COL_PANEL.r, COL_PANEL.g, COL_PANEL.b, 255);
     SDL_Rect sbg = {sx, sy, MINI_STATUS_W, MINI_STATUS_H};
     SDL_RenderFillRect(r, &sbg);
@@ -947,7 +985,7 @@ void gui_draw_full_tracker(SDL_Renderer *r, const PlayerState *ps) {
     }
 
     draw_menu_bar(r, ps, WIN_W);
-    draw_text(r, MENU_MINI_X + 4, 8, "Mini (Tab)", COL_TEXT_WHITE);
+    /* No separate "Mini (Tab)" free-floating text — it's in the box. */
 
     if (menu_open == 1) draw_file_menu_popup(r);
 }
@@ -1076,3 +1114,33 @@ void gui_draw_info_dialog(SDL_Renderer *r) {
     draw_text(r, box.x + 20, box.y + 170, "Tab - Mini player, P - Playlist", COL_TEXT_WHITE);
     draw_text(r, box.x + 20, box.y + 190, "Click anywhere to close.", COL_TEXT_RED);
 }
+
+/* ==================== FPS OVERLAY ==================== */
+void gui_draw_fps_overlay(SDL_Renderer *r, int fps) {
+    if (fps < 0) fps = 0;
+    if (fps > 9999) fps = 9999;
+
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d FPS", fps);
+
+    int text_w = (int)strlen(buf) * 8;
+    int pad = 4;
+    int box_w = text_w + pad * 2;
+    int box_h = 12;
+    int bar_w = mini_mode ? MINI_W : WIN_W;
+    int x = bar_w - box_w - 6;
+    int y = (MENU_H - box_h) / 2;
+    if (x < 0) x = 0;
+
+    SDL_SetRenderDrawColor(r, COL_TITLE_BG.r, COL_TITLE_BG.g, COL_TITLE_BG.b, 255);
+    SDL_Rect bg = {x, y, box_w, box_h};
+    SDL_RenderFillRect(r, &bg);
+    draw_bevel(r, x, y, box_w, box_h, 0);
+
+    SDL_Color col = COL_TEXT_GREEN;
+    if (fps < 30)      col = COL_TEXT_RED;
+    else if (fps < 50) col = (SDL_Color){240, 220, 100, 255};
+
+    draw_text(r, x + pad, y + 2, buf, col);
+}
+

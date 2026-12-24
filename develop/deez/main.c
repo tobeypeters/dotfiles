@@ -14,6 +14,8 @@
 #include <errno.h>
 #include <pwd.h>
 #include <poll.h>
+#include <getopt.h>
+#include <signal.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -21,13 +23,13 @@
 #include "gui.h"
 #include "native_dialog.h"
 #include "ffmpeg_player.h"
-
-/* 0 = silent, 1 = errors + diagnostics, 2 = verbose */
-#define MP_VERBOSE 1
+#include "settings.h"
+#include "config.h"
 
 #define SAMPLE_RATE 44100
 #define BUFFER_SIZE 2048
-#define CONFIG_DIR_NAME "ModPlayer"
+#define CONFIG_DIR_NAME "deez"
+#define LEGACY_CONFIG_DIR_NAME "ModPlayer"
 #define WATCH_MAX 4096
 
 PlaylistItem playlist[PLAYLIST_MAX];
@@ -47,8 +49,12 @@ int mouse_x = 0, mouse_y = 0;
 
 static char playlist_config_dir[PATH_MAX - 16] = "";
 static char playlist_config_file[PATH_MAX] = "";
-static char playlist_sort_file[PATH_MAX] = "";
-static char last_played_file[PATH_MAX] = "";
+static char legacy_playlist_file[PATH_MAX] = "";
+static char legacy_sort_file[PATH_MAX] = "";
+static char legacy_last_file[PATH_MAX] = "";
+
+static char g_config_path[PATH_MAX] = "";
+static volatile int g_config_ignore_next_write = 0;
 
 xmp_context ctx = NULL;
 static int16_t audio_buffer[BUFFER_SIZE * 2];
@@ -62,8 +68,6 @@ SDL_AudioDeviceID dev = 0;
 static Backend current_backend = BACKEND_NONE;
 
 int dragging_list = 0;
-static int dragging_pos = 0;
-static int dragging_mini_pos = 0;
 int mini_mode = 0;
 
 int list_scroll_offset = 0;
@@ -85,9 +89,10 @@ static int g_icon_w = 0, g_icon_h = 0;
 
 static int logged_null_ctx = 0;
 
-/* Deferred dialog requests. Open GTK dialogs only after SDL has received
-   the initiating mouse-button release, so SDL no longer owns the pointer
-   grab when GTK enters its blocking dialog loop. */
+/* Position trackbar drag state */
+static int dragging_pos = 0;
+static float drag_pos_value = 0.0f;
+
 enum PendingDialog {
     PENDING_NONE = 0,
     PENDING_LOAD_FILE,
@@ -95,10 +100,17 @@ enum PendingDialog {
     PENDING_ADD_FOLDER,
 };
 static enum PendingDialog pending_dialog = PENDING_NONE;
-/* Do not enter a blocking GTK dialog until the initiating click is released. */
 static int left_mouse_down = 0;
 
-typedef struct { int wd; char path[PATH_MAX]; int used; } WatchEntry;
+typedef enum { WATCH_FILE, WATCH_PLAYLIST, WATCH_CONFIG } WatchKind;
+
+typedef struct {
+    int        wd;
+    char       path[PATH_MAX];
+    int        used;
+    WatchKind  kind;
+} WatchEntry;
+
 static int inotify_fd = -1;
 static WatchEntry watch_table[WATCH_MAX];
 static int watch_table_count = 0;
@@ -121,18 +133,18 @@ static void playlist_play_prev(void);
 static void playlist_play_next(void);
 static void transport_action(int btn);
 static void playlist_save_sort_mode(void);
-static void playlist_load_sort_mode(void);
 static void playlist_set_sort_mode(int mode);
 static void create_editor_window(void);
 static void destroy_editor_window(void);
+static void config_reload_and_apply(void);
+static void config_watch_init(void);
+static void handle_main_click(int mx, int my, int clicks, int mod);
+static void save_last_played(const char *path);
+static void apply_seek_fraction(float frac);
+static int  hit_full_trackbar(int mx, int my);
+static int  hit_mini_trackbar(int mx, int my);
 
-#define LOG(...) do { if (MP_VERBOSE >= 1) fprintf(stderr, __VA_ARGS__); } while (0)
-
-static double clamp01(double v) {
-    if (v < 0.0) return 0.0;
-    if (v > 1.0) return 1.0;
-    return v;
-}
+#define LOG(...) do { if (g_settings.debug_mode) fprintf(stderr, __VA_ARGS__); } while (0)
 
 static void expand_tilde(const char *in, char *out, size_t outsz) {
     if (in[0] == '~' && (in[1] == '/' || in[1] == '\0')) {
@@ -150,13 +162,7 @@ static void update_peak(int c, float t) {
 }
 
 static void apply_verbose_level(void) {
-#if MP_VERBOSE == 0
-    ffp_set_log_level(0);
-#elif MP_VERBOSE == 1
-    ffp_set_log_level(1);
-#else
-    ffp_set_log_level(2);
-#endif
+    ffp_set_log_level(g_settings.debug_mode ? 1 : 0);
 }
 
 static void dialog_begin(void) {
@@ -167,13 +173,12 @@ static void dialog_begin(void) {
 
 static void dialog_end(void) {
     LOG("dialog_end\n");
-    /* Do not flush SDL's queue here: that can discard quit, close, and input
-       events generated while the native dialog was open. */
     if (dev && is_playing && !paused) SDL_PauseAudioDevice(dev, 0);
 }
 
 static void load_app_icon(SDL_Renderer *rend) {
-    const char *paths[] = { "icon.png", "./icon.png", "/usr/share/modplayer/icon.png", NULL };
+    const char *base = g_settings.icon_path[0] ? g_settings.icon_path : "icon.png";
+    const char *paths[4] = { base, "icon.png", "./icon.png", NULL };
     unsigned char *pixels = NULL;
     int w = 0, h = 0, comp = 0;
 
@@ -205,6 +210,7 @@ static void load_app_icon(SDL_Renderer *rend) {
 
     SDL_SetWindowIcon(g_window, surf);
 
+    if (g_icon_tex) SDL_DestroyTexture(g_icon_tex);
     g_icon_tex = SDL_CreateTextureFromSurface(rend, surf);
     if (g_icon_tex) {
         g_icon_w = w;
@@ -228,8 +234,13 @@ static void playlist_resolve_config_paths(void) {
              "%s/.config/%s", home, CONFIG_DIR_NAME);
     snprintf(playlist_config_file, sizeof(playlist_config_file),
              "%s/playlist.txt", playlist_config_dir);
-    snprintf(playlist_sort_file, sizeof(playlist_sort_file),
-             "%s/sort.txt", playlist_config_dir);
+
+    snprintf(legacy_playlist_file, sizeof(legacy_playlist_file),
+             "%s/.config/%s/playlist.txt", home, LEGACY_CONFIG_DIR_NAME);
+    snprintf(legacy_sort_file, sizeof(legacy_sort_file),
+             "%s/.config/%s/sort.txt", home, LEGACY_CONFIG_DIR_NAME);
+    snprintf(legacy_last_file, sizeof(legacy_last_file),
+             "%s/.config/%s/last.txt", home, LEGACY_CONFIG_DIR_NAME);
 
     struct stat st;
     char cfg_root[PATH_MAX];
@@ -238,26 +249,36 @@ static void playlist_resolve_config_paths(void) {
     if (stat(playlist_config_dir, &st) != 0) mkdir(playlist_config_dir, 0755);
 }
 
-static void playlist_load_sort_mode(void) {
+static void playlist_migrate_legacy(void) {
     playlist_resolve_config_paths();
-    playlist_sort_mode = 0;
-    FILE *f = fopen(playlist_sort_file, "r");
-    if (!f) return;
-    int v = 0;
-    if (fscanf(f, "%d", &v) == 1) {
-        if (v < 0) v = 0;
-        if (v > 3) v = 3;
-        playlist_sort_mode = v;
+
+    struct stat st;
+    if (stat(playlist_config_file, &st) != 0 &&
+        stat(legacy_playlist_file, &st) == 0) {
+        FILE *in = fopen(legacy_playlist_file, "r");
+        if (in) {
+            FILE *out = fopen(playlist_config_file, "w");
+            if (out) {
+                char buf[4096];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+                    fwrite(buf, 1, n, out);
+                fclose(out);
+                LOG("migrated playlist: %s -> %s\n",
+                    legacy_playlist_file, playlist_config_file);
+            }
+            fclose(in);
+        }
     }
-    fclose(f);
+}
+
+static void playlist_load_sort_mode(void) {
+    playlist_sort_mode = g_settings.playlist_sort_mode;
 }
 
 static void playlist_save_sort_mode(void) {
-    playlist_resolve_config_paths();
-    FILE *f = fopen(playlist_sort_file, "w");
-    if (!f) return;
-    fprintf(f, "%d\n", playlist_sort_mode);
-    fclose(f);
+    g_settings.playlist_sort_mode = playlist_sort_mode;
+    if (g_config_path[0]) config_save(g_config_path);
 }
 
 static void playlist_set_sort_mode(int mode) {
@@ -266,37 +287,50 @@ static void playlist_set_sort_mode(int mode) {
     playlist_save_sort_mode();
 }
 
-static void last_played_path(char *out, size_t outsz) {
+static void migrate_legacy_sort_and_last(void) {
     playlist_resolve_config_paths();
-    snprintf(out, outsz, "%s/last.txt", playlist_config_dir);
-}
+    struct stat st;
 
-static void load_last_played(void) {
-    char path[PATH_MAX];
-    last_played_path(path, sizeof(path));
-    last_played_file[0] = '\0';
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    char raw[PATH_MAX];
-    raw[0] = '\0';
-    if (fgets(raw, sizeof(raw), f)) {
-        size_t n = strlen(raw);
-        while (n > 0 && (raw[n-1] == '\n' || raw[n-1] == '\r'))
-            raw[--n] = '\0';
-        expand_tilde(raw, last_played_file, sizeof(last_played_file));
+    if (g_settings.playlist_sort_mode == 0 &&
+        stat(legacy_sort_file, &st) == 0) {
+        FILE *f = fopen(legacy_sort_file, "r");
+        if (f) {
+            int v = 0;
+            if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 3) {
+                g_settings.playlist_sort_mode = v;
+                playlist_sort_mode = v;
+            }
+            fclose(f);
+            LOG("migrated sort mode from %s\n", legacy_sort_file);
+        }
     }
-    fclose(f);
-    LOG("last_played = \"%s\"\n", last_played_file);
+
+    if (g_settings.last_played[0] == '\0' &&
+        stat(legacy_last_file, &st) == 0) {
+        FILE *f = fopen(legacy_last_file, "r");
+        if (f) {
+            char raw[PATH_MAX];
+            if (fgets(raw, sizeof(raw), f)) {
+                size_t n = strlen(raw);
+                while (n > 0 && (raw[n-1] == '\n' || raw[n-1] == '\r'))
+                    raw[--n] = '\0';
+                char expanded[PATH_MAX];
+                expand_tilde(raw, expanded, sizeof(expanded));
+                snprintf(g_settings.last_played, sizeof(g_settings.last_played),
+                         "%s", expanded);
+                LOG("migrated last-played from %s\n", legacy_last_file);
+            }
+            fclose(f);
+        }
+    }
+
+    if (g_config_path[0]) config_save(g_config_path);
 }
 
 static void save_last_played(const char *path) {
     if (!path || !path[0]) return;
-    char file[PATH_MAX];
-    last_played_path(file, sizeof(file));
-    FILE *f = fopen(file, "w");
-    if (!f) return;
-    fprintf(f, "%s\n", path);
-    fclose(f);
+    snprintf(g_settings.last_played, sizeof(g_settings.last_played), "%s", path);
+    if (g_config_path[0]) config_save(g_config_path);
 }
 
 static Backend backend_for_path(const char *path) {
@@ -341,16 +375,9 @@ static int load_module(const char *filepath) {
     if (!filepath || !filepath[0]) { LOG("load_module: empty path\n"); return 0; }
     LOG("load_module: \"%s\"\n", filepath);
 
-    struct stat st;
-    if (stat(filepath, &st) != 0)
-        LOG("  stat: %s\n", strerror(errno));
-    else
-        LOG("  stat: size=%lld mode=%o\n", (long long)st.st_size, st.st_mode);
-
     stop_and_unload();
 
     Backend b = backend_for_path(filepath);
-    LOG("  backend=%d\n", (int)b);
 
     if (b == BACKEND_FFMPEG) {
         if (!ffp_load(filepath)) {
@@ -366,18 +393,15 @@ static int load_module(const char *filepath) {
 
         xmp_context new_ctx = xmp_create_context();
         if (!new_ctx) {
-            LOG("  xmp_create_context FAILED\n");
             SDL_UnlockAudioDevice(dev);
             return 0;
         }
         if (xmp_load_module(new_ctx, filepath) != 0) {
-            LOG("  xmp_load_module FAILED (not a valid module?)\n");
             xmp_free_context(new_ctx);
             SDL_UnlockAudioDevice(dev);
             return 0;
         }
-        if (xmp_start_player(new_ctx, SAMPLE_RATE, 0) != 0) {
-            LOG("  xmp_start_player FAILED\n");
+        if (xmp_start_player(new_ctx, g_settings.sample_rate, 0) != 0) {
             xmp_release_module(new_ctx);
             xmp_free_context(new_ctx);
             SDL_UnlockAudioDevice(dev);
@@ -397,7 +421,6 @@ static int load_module(const char *filepath) {
     playlist_update_current_view_pos();
     logged_null_ctx = 0;
 
-    LOG("  loaded OK; is_playing=1, unpausing audio\n");
     SDL_PauseAudioDevice(dev, 0);
     return 1;
 }
@@ -405,7 +428,6 @@ static int load_module(const char *filepath) {
 static int load_first_playlist_item(void) {
     for (int i = 0; i < playlist_view_count; i++) {
         int p_idx = playlist_view[i];
-        LOG("  trying [%d] \"%s\"\n", p_idx, playlist[p_idx].path);
         if (load_module(playlist[p_idx].path)) {
             playlist_focus = p_idx;
             playlist_anchor = p_idx;
@@ -418,13 +440,9 @@ static int load_first_playlist_item(void) {
 }
 
 static int load_last_played_if_in_playlist(void) {
-    if (!last_played_file[0]) { LOG("  no last-played path\n"); return 0; }
-    int idx = playlist_index_of_path(last_played_file);
-    if (idx < 0) {
-        LOG("  last-played not in playlist: \"%s\"\n", last_played_file);
-        return 0;
-    }
-    LOG("  last-played is playlist[%d]\n", idx);
+    if (!g_settings.last_played[0]) return 0;
+    int idx = playlist_index_of_path(g_settings.last_played);
+    if (idx < 0) return 0;
     if (!load_module(playlist[idx].path)) return 0;
     playlist_focus = idx;
     playlist_anchor = idx;
@@ -483,6 +501,31 @@ static void transport_action(int btn) {
     }
 }
 
+/* Translate a normalized fraction into a seek on the current backend. */
+static void apply_seek_fraction(float frac) {
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    if (!is_playing) return;
+
+    double total = 0.0;
+    if (current_backend == BACKEND_FFMPEG) {
+        total = ffp_duration();
+    } else if (current_backend == BACKEND_XMP && ctx) {
+        struct xmp_frame_info fi;
+        memset(&fi, 0, sizeof(fi));
+        xmp_get_frame_info(ctx, &fi);
+        if (fi.total_time > 0) total = fi.total_time / 1000.0;
+    }
+    if (total <= 0.0) return;
+
+    double target = (double)frac * total;
+    if (current_backend == BACKEND_FFMPEG) {
+        ffp_seek(target);
+    } else if (current_backend == BACKEND_XMP && ctx) {
+        xmp_seek_time(ctx, (int)(target * 1000.0));
+    }
+}
+
 static void build_player_state(PlayerState *ps,
                                struct xmp_module_info *mi,
                                struct xmp_frame_info *fi) {
@@ -497,7 +540,7 @@ static void build_player_state(PlayerState *ps,
         ps->title = ffp_title();
         ps->format = ffp_format();
         ps->channels = 2;
-        ps->samplerate = SAMPLE_RATE;
+        ps->samplerate = g_settings.sample_rate;
     } else if (current_backend == BACKEND_XMP) {
         ps->mi = mi;
         ps->fi = fi;
@@ -519,7 +562,6 @@ static void build_player_state(PlayerState *ps,
 
 void audio_callback(void *ud, Uint8 *stream, int len) {
     (void)ud;
-    /* SDL invokes this callback with the audio device serialized. */
     if (!is_playing) { memset(stream, 0, len); return; }
 
     if (current_backend == BACKEND_FFMPEG) {
@@ -549,7 +591,6 @@ void audio_callback(void *ud, Uint8 *stream, int len) {
         update_peak(3, 0.0f);
         if (channel_peak[2] < 0.01f) channel_peak[2] = 0.0f;
         if (channel_peak[3] < 0.01f) channel_peak[3] = 0.0f;
-
         return;
     }
 
@@ -584,12 +625,10 @@ void audio_callback(void *ud, Uint8 *stream, int len) {
             if (ar > pr) pr = ar;
         }
         samples_written += to * 2;
-
         update_peak(0, pl);
         update_peak(1, pr);
         update_peak(2, pl * 0.8f);
         update_peak(3, pr * 0.8f);
-
         out += to * 2; need -= to;
     }
     if (samples_written < BUFFER_SIZE * 2)
@@ -661,17 +700,20 @@ static int playlist_index_of_path(const char *p) {
 
 static int playlist_insert(const char *path) {
     if (!path || !path[0] || playlist_count >= PLAYLIST_MAX) return 0;
-    if (strlen(path) >= PLAYLIST_PATH_MAX) {
-        LOG("playlist: path too long, skipping: %.120s\n", path);
-        return 0;
-    }
+    if (strlen(path) >= PLAYLIST_PATH_MAX) return 0;
     if (!playlist_path_has_supported_ext(path)) return 0;
     if (playlist_index_of_path(path) >= 0) return 0;
+
     memcpy(playlist[playlist_count].path, path, strlen(path) + 1);
+
     const char *base = strrchr(path, '/');
-    snprintf(playlist[playlist_count].display,
-             sizeof(playlist[playlist_count].display),
-             "%s", base ? base + 1 : path);
+    const char *disp = base ? base + 1 : path;
+    size_t dl = strlen(disp);
+    if (dl >= sizeof(playlist[playlist_count].display))
+        dl = sizeof(playlist[playlist_count].display) - 1;
+    memcpy(playlist[playlist_count].display, disp, dl);
+    playlist[playlist_count].display[dl] = '\0';
+
     playlist_selected[playlist_count] = 0;
     playlist_count++;
     return 1;
@@ -717,7 +759,7 @@ static int watch_find(const char *path) {
     return -1;
 }
 
-static int watch_add(const char *path, int is_dir) {
+static int watch_add(const char *path, int is_dir, WatchKind kind) {
     if (inotify_fd < 0) return -1;
     if (watch_find(path) >= 0) return 0;
     if (watch_table_count >= WATCH_MAX) return -1;
@@ -729,6 +771,7 @@ static int watch_add(const char *path, int is_dir) {
     watch_table[watch_table_count].wd = wd;
     snprintf(watch_table[watch_table_count].path, PATH_MAX, "%s", path);
     watch_table[watch_table_count].used = 1;
+    watch_table[watch_table_count].kind = kind;
     watch_table_count++;
     return 0;
 }
@@ -743,14 +786,19 @@ static void watch_remove_index(int idx) {
 
 static void watch_resync_playlist(void) {
     if (inotify_fd < 0) return;
-    for (int i = watch_table_count - 1; i >= 0; i--) watch_remove_index(i);
-    for (int i = 0; i < playlist_count; i++) watch_add(playlist[i].path, 0);
+    for (int i = watch_table_count - 1; i >= 0; i--) {
+        if (watch_table[i].kind == WATCH_PLAYLIST) watch_remove_index(i);
+    }
+    for (int i = 0; i < playlist_count; i++) watch_add(playlist[i].path, 0, WATCH_PLAYLIST);
     enum { MAX_SEEN_DIRS = 1024 };
     char *seen = calloc((size_t)MAX_SEEN_DIRS, PATH_MAX);
     int seen_count = 0;
     for (int i = 0; i < playlist_count; i++) {
         char tmp[PATH_MAX];
-        snprintf(tmp, sizeof(tmp), "%s", playlist[i].path);
+        size_t pl = strlen(playlist[i].path);
+        if (pl >= sizeof(tmp)) pl = sizeof(tmp) - 1;
+        memcpy(tmp, playlist[i].path, pl);
+        tmp[pl] = '\0';
         char *slash = strrchr(tmp, '/');
         if (!slash) continue;
         *slash = '\0';
@@ -762,10 +810,9 @@ static void watch_resync_playlist(void) {
             if (!dup && seen_count < MAX_SEEN_DIRS) {
                 snprintf(seen + (size_t)seen_count * PATH_MAX, PATH_MAX, "%s", tmp);
                 seen_count++;
-                watch_add(tmp, 1);
+                watch_add(tmp, 1, WATCH_PLAYLIST);
             }
         } else {
-            /* Allocation failure: still watch each file; omit directory watches. */
             break;
         }
     }
@@ -790,7 +837,7 @@ static void playlist_load_from_disk(void) {
     playlist_resolve_config_paths();
     playlist_count = 0;
     FILE *f = fopen(playlist_config_file, "r");
-    if (!f) { LOG("no playlist file at %s\n", playlist_config_file); playlist_rebuild_view(); return; }
+    if (!f) { playlist_rebuild_view(); return; }
     char line[PLAYLIST_PATH_MAX + 2];
     while (fgets(line, sizeof(line), f) && playlist_count < PLAYLIST_MAX) {
         size_t n = strlen(line);
@@ -799,32 +846,29 @@ static void playlist_load_from_disk(void) {
         if (!had_newline && !feof(f)) {
             int ch;
             while ((ch = fgetc(f)) != '\n' && ch != EOF) { }
-            LOG("playlist: skipping overlong path entry\n");
             continue;
         }
-        if (n >= PLAYLIST_PATH_MAX) {
-            LOG("playlist: skipping overlong path entry\n");
-            continue;
-        }
+        if (n >= PLAYLIST_PATH_MAX) continue;
         if (n == 0 || line[0] == '#') continue;
 
         char expanded[PLAYLIST_PATH_MAX];
         expand_tilde(line, expanded, sizeof(expanded));
-        if (strlen(expanded) >= sizeof(playlist[playlist_count].path)) {
-            LOG("playlist: skipping path too long after ~ expansion\n");
-            continue;
-        }
+        if (strlen(expanded) >= sizeof(playlist[playlist_count].path)) continue;
 
         memcpy(playlist[playlist_count].path, expanded, strlen(expanded) + 1);
+
         const char *base = strrchr(expanded, '/');
-        snprintf(playlist[playlist_count].display,
-                 sizeof(playlist[playlist_count].display),
-                 "%s", base ? base + 1 : expanded);
+        const char *disp = base ? base + 1 : expanded;
+        size_t dl = strlen(disp);
+        if (dl >= sizeof(playlist[playlist_count].display))
+            dl = sizeof(playlist[playlist_count].display) - 1;
+        memcpy(playlist[playlist_count].display, disp, dl);
+        playlist[playlist_count].display[dl] = '\0';
+
         playlist_selected[playlist_count] = 0;
         playlist_count++;
     }
     fclose(f);
-    LOG("loaded %d playlist entries from %s\n", playlist_count, playlist_config_file);
     playlist_rebuild_view();
     watch_resync_playlist();
 }
@@ -833,20 +877,15 @@ static void playlist_save_to_disk(void) {
     playlist_resolve_config_paths();
     FILE *f = fopen(playlist_config_file, "w");
     if (!f) return;
-    fprintf(f, "# ModPlayer playlist (one path per line)\n");
+    fprintf(f, "# deez playlist (one path per line)\n");
     for (int i = 0; i < playlist_count; i++) fprintf(f, "%s\n", playlist[i].path);
     fclose(f);
 }
 
 static void playlist_add_folder_recursive_depth(const char *dir, unsigned depth) {
-    /* Prevent pathological trees and symlink cycles. Symlinks are deliberately
-       not followed; this keeps recursive imports bounded and predictable. */
     if (!dir || depth > 64 || playlist_count >= PLAYLIST_MAX) return;
     DIR *d = opendir(dir);
-    if (!d) {
-        LOG("playlist scan: cannot open %s: %s\n", dir, strerror(errno));
-        return;
-    }
+    if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && playlist_count < PLAYLIST_MAX) {
         if (ent->d_name[0] == '.') continue;
@@ -874,156 +913,64 @@ static void playlist_remove_selected(void) {
     if (!any) return;
 
     char focus_path[PLAYLIST_PATH_MAX] = "";
-    char anchor_path[PLAYLIST_PATH_MAX] = "";
     if (playlist_focus >= 0 && playlist_focus < playlist_count)
         snprintf(focus_path, sizeof(focus_path), "%s", playlist[playlist_focus].path);
-    if (playlist_anchor >= 0 && playlist_anchor < playlist_count)
-        snprintf(anchor_path, sizeof(anchor_path), "%s", playlist[playlist_anchor].path);
 
-    int cur_deleted = 0;
-    if (current_file[0]) {
-        int cur = playlist_index_of_path(current_file);
-        if (cur >= 0 && cur < playlist_count && playlist_selected[cur]) cur_deleted = 1;
-    }
-    for (int i = playlist_count - 1; i >= 0; i--) {
-        if (playlist_selected[i]) {
-            for (int k = i; k < playlist_count - 1; k++) {
-                playlist[k] = playlist[k + 1];
-                playlist_selected[k] = playlist_selected[k + 1];
-            }
-            playlist_count--;
-            playlist_selected[playlist_count] = 0;
+    int keep = 0;
+    for (int i = 0; i < playlist_count; i++) {
+        if (playlist_selected[i]) continue;
+        if (keep != i) {
+            playlist[keep] = playlist[i];
+            playlist_selected[keep] = playlist_selected[i];
         }
+        keep++;
     }
-    playlist_focus = focus_path[0] ? playlist_index_of_path(focus_path) : -1;
-    playlist_anchor = anchor_path[0] ? playlist_index_of_path(anchor_path) : -1;
+    playlist_count = keep;
+
+    playlist_rebuild_view();
+    playlist_save_to_disk();
+    watch_resync_playlist();
+
+    playlist_focus = -1;
+    playlist_anchor = -1;
+    if (focus_path[0]) {
+        int idx = playlist_index_of_path(focus_path);
+        if (idx >= 0) playlist_focus = idx;
+    }
     if (playlist_focus < 0 && playlist_count > 0) playlist_focus = 0;
-    if (cur_deleted) stop_and_unload();
-    playlist_rebuild_view();
-    playlist_save_to_disk();
-    watch_resync_playlist();
+    playlist_editor_scroll_to_focus();
 }
 
-static void playlist_add_folder_via_dialog(void) {
-    LOG("add_folder: begin\n");
-    char dir[PATH_MAX];
-    dir[0] = '\0';
-
-    dialog_begin();
-    LOG("add_folder: calling nd_pick_folder\n");
-    int ok = nd_pick_folder(dir, sizeof(dir));
-    LOG("add_folder: nd_pick_folder returned %d dir=\"%s\"\n", ok, ok ? dir : "");
-
-    if (!ok) {
-        dialog_end();
-        return;
-    }
-
-    LOG("add_folder: recursing %s\n", dir);
-    playlist_add_folder_recursive(dir);
-    LOG("add_folder: recursion done, playlist_count=%d\n", playlist_count);
-
-    playlist_rebuild_view();
+static void playlist_clear_all(void) {
+    if (playlist_count <= 0) return;
+    playlist_count = 0;
+    playlist_view_count = 0;
+    playlist_focus = -1;
+    playlist_anchor = -1;
+    playlist_scroll = 0;
+    memset(playlist_selected, 0, sizeof(playlist_selected));
     playlist_save_to_disk();
     watch_resync_playlist();
-    LOG("add_folder: complete\n");
-
-    dialog_end();
-}
-
-static void playlist_add_files_via_dialog(void) {
-    LOG("add_files: begin\n");
-    static char paths[(PLAYLIST_PATH_MAX + 1) * 256];
-    paths[0] = '\0';
-    int n = 0;
-
-    dialog_begin();
-    LOG("add_files: calling nd_pick_module_files\n");
-    int ok = nd_pick_module_files(paths, sizeof(paths), &n, 256);
-    LOG("add_files: nd_pick_module_files returned %d n=%d\n", ok, n);
-
-    if (!ok) {
-        dialog_end();
-        return;
-    }
-
-    char *saveptr = NULL;
-    char *tok = strtok_r(paths, "\n", &saveptr);
-    while (tok) {
-        playlist_insert(tok);
-        tok = strtok_r(NULL, "\n", &saveptr);
-    }
-    LOG("add_files: inserted, playlist_count=%d\n", playlist_count);
-    playlist_rebuild_view();
-    playlist_save_to_disk();
-    watch_resync_playlist();
-    LOG("add_files: complete\n");
-
-    dialog_end();
-}
-
-static int dialog_in_progress = 0;
-
-static void pick_and_load_module(void) {
-    if (dialog_in_progress) return;
-    dialog_in_progress = 1;
-
-    char p[PATH_MAX];
-    p[0] = '\0';
-
-    dialog_begin();
-    LOG("pick_and_load: calling nd_pick_module_file\n");
-    int ok = nd_pick_module_file(p, sizeof(p));
-    LOG("pick_and_load: returned %d path=\"%s\"\n", ok, ok ? p : "");
-
-    if (ok && p[0]) load_module(p);
-
-    dialog_end();
-    dialog_in_progress = 0;
 }
 
 static void playlist_editor_scroll_to_focus(void) {
-    if (playlist_view_count == 0) return;
-
-    int target = -1;
-    if (current_file[0])
-        target = playlist_index_of_path(current_file);
-    if (target < 0 && last_played_file[0])
-        target = playlist_index_of_path(last_played_file);
-    if (target < 0 && playlist_focus >= 0 && playlist_focus < playlist_count)
-        target = playlist_focus;
-    if (target < 0) target = playlist_view[0];
-
-    int any_selected = 0;
-    for (int i = 0; i < playlist_count; i++)
-        if (playlist_selected[i]) { any_selected = 1; break; }
-    if (!any_selected) {
-        for (int i = 0; i < playlist_count; i++) playlist_selected[i] = 0;
-        playlist_selected[target] = 1;
-        playlist_anchor = target;
-    }
-    playlist_focus = target;
-
-    int view_row = -1;
-    for (int i = 0; i < playlist_view_count; i++)
-        if (playlist_view[i] == target) { view_row = i; break; }
-    if (view_row < 0) return;
-
-    int xs[PL_BTN_COUNT], ws[PL_BTN_COUNT];
-    int toolbar_y = gui_playlist_toolbar_layout(xs, ws);
-    int list_y = toolbar_y + PL_BTN_H + PL_PAD;
-    int list_h = EDITOR_H - list_y - PL_PAD;
-    int rows = list_h / PL_ROW_H;
+    if (playlist_focus < 0) return;
+    int view = -1;
+    for (int v = 0; v < playlist_view_count; v++)
+        if (playlist_view[v] == playlist_focus) { view = v; break; }
+    if (view < 0) return;
+    int rows = (EDITOR_H - (PL_TITLE_H + PL_PAD + PL_BTN_H + PL_PAD) - PL_PAD) / PL_ROW_H;
     if (rows < 1) rows = 1;
-
-    playlist_scroll = view_row - rows / 2;
-    if (playlist_scroll < 0) playlist_scroll = 0;
-    if (playlist_scroll > playlist_view_count - rows)
-        playlist_scroll = playlist_view_count - rows;
+    if (view < playlist_scroll) playlist_scroll = view;
+    if (view >= playlist_scroll + rows) playlist_scroll = view - rows + 1;
     if (playlist_scroll < 0) playlist_scroll = 0;
 }
 
 static void playlist_editor_handle_click(int mx, int my, int clicks, int mod) {
+    int xs[PL_BTN_COUNT], ws[PL_BTN_COUNT];
+    int tb_y = gui_playlist_toolbar_layout(xs, ws);
+    (void)xs; (void)ws;
+
     if (mx >= EDITOR_W - 30 && mx <= EDITOR_W - 10 &&
         my >= 5 && my <= 25) {
         playlist_editor_open = 0;
@@ -1031,532 +978,547 @@ static void playlist_editor_handle_click(int mx, int my, int clicks, int mod) {
     }
 
     int btn = gui_playlist_button_hit(mx, my);
-    if (btn >= 0) {
-        if (!gui_playlist_button_enabled(btn)) return;
+    if (btn >= 0 && gui_playlist_button_enabled(btn)) {
         switch (btn) {
-        case PL_BTN_ADD_FOLDER: pending_dialog = PENDING_ADD_FOLDER; return;
-        case PL_BTN_ADD_FILES:  pending_dialog = PENDING_LOAD_FILES; return;
-        case PL_BTN_SORT_AZ:    playlist_set_sort_mode(1); return;
-        case PL_BTN_SORT_ZA:    playlist_set_sort_mode(2); return;
-        case PL_BTN_SORT_TYPE:  playlist_set_sort_mode(3); return;
-        case PL_BTN_DELETE:     playlist_remove_selected(); return;
-        case PL_BTN_CLEAR: {
-            int cur_deleted = 0;
-            if (current_file[0] && playlist_index_of_path(current_file) >= 0) cur_deleted = 1;
+        case PL_BTN_ADD_FOLDER: pending_dialog = PENDING_ADD_FOLDER; break;
+        case PL_BTN_ADD_FILES:  pending_dialog = PENDING_LOAD_FILES; break;
+        case PL_BTN_SORT_AZ:    playlist_set_sort_mode(1); break;
+        case PL_BTN_SORT_ZA:    playlist_set_sort_mode(2); break;
+        case PL_BTN_SORT_TYPE:  playlist_set_sort_mode(3); break;
+        case PL_BTN_DELETE:     playlist_remove_selected(); break;
+        case PL_BTN_CLEAR:      playlist_clear_all(); break;
+        }
+        return;
+    }
+
+    int list_y = tb_y + PL_BTN_H + PL_PAD;
+    int list_h = EDITOR_H - list_y - PL_PAD;
+    if (my < list_y || my > list_y + list_h) return;
+    if (mx < PL_PAD || mx > EDITOR_W - PL_PAD) return;
+
+    int row = (my - (list_y + 2)) / PL_ROW_H;
+    if (row < 0) return;
+    int view_idx = playlist_scroll + row;
+    if (view_idx >= playlist_view_count) return;
+    int p_idx = playlist_view[view_idx];
+
+    if (mod & KMOD_CTRL) {
+        playlist_selected[p_idx] = !playlist_selected[p_idx];
+        playlist_anchor = p_idx;
+    } else if ((mod & KMOD_SHIFT) && playlist_anchor >= 0) {
+        int a_v = -1, b_v = view_idx;
+        for (int v = 0; v < playlist_view_count; v++)
+            if (playlist_view[v] == playlist_anchor) { a_v = v; break; }
+        if (a_v >= 0) {
+            int lo = a_v < b_v ? a_v : b_v;
+            int hi = a_v < b_v ? b_v : a_v;
             for (int k = 0; k < playlist_count; k++) playlist_selected[k] = 0;
-            playlist_count = 0; playlist_view_count = 0;
-            playlist_focus = -1; playlist_anchor = -1;
-            current_view_pos = -1;
-            if (cur_deleted) stop_and_unload();
-            playlist_save_to_disk();
-            watch_resync_playlist();
+            for (int v = lo; v <= hi; v++) playlist_selected[playlist_view[v]] = 1;
+        }
+    } else {
+        for (int k = 0; k < playlist_count; k++) playlist_selected[k] = 0;
+        playlist_selected[p_idx] = 1;
+        playlist_anchor = p_idx;
+    }
+    playlist_focus = p_idx;
+    if (clicks >= 2) {
+        if (load_module(playlist[p_idx].path)) {
+            playlist_focus = p_idx;
+            playlist_anchor = p_idx;
+        }
+    }
+}
+
+/* ---------------- Trackbar hit tests ---------------- */
+
+/* The full-window trackbar's y-position is centered on STAT_Y + PROG_Y_OFFSET,
+   with height PROG_GRIP_H. The x-range is computed by gui_pos_track_bounds. */
+static int hit_full_trackbar(int mx, int my) {
+    int stat_x = 340;
+    int stat_w = PANEL_X + PANEL_W - stat_x;
+    if (stat_w < 1) stat_w = 1;
+    int tx, tw;
+    gui_pos_track_bounds(stat_x, stat_w, &tx, &tw);
+    int ty = gui_pos_origin_y(STAT_Y);
+    if (my < ty || my > ty + PROG_GRIP_H) return 0;
+    if (mx < tx - 2 || mx > tx + tw + 2) return 0;
+    return 1;
+}
+
+static int hit_mini_trackbar(int mx, int my) {
+    if (my < MINI_TRACKBAR_Y || my > MINI_TRACKBAR_Y + PROG_GRIP_H) return 0;
+    if (mx < MINI_TRACKBAR_X - 2 ||
+        mx > MINI_TRACKBAR_X + MINI_TRACKBAR_W + 2) return 0;
+    return 1;
+}
+
+/* ---------------- Main window click dispatch ---------------- */
+static void handle_file_menu_popup_click(int mx, int my) {
+    int x0 = MENU_FILE_X;
+    int y0 = MENU_BAR_H;                 /* was MENU_H */
+    int w  = 150;
+    int h  = 90;
+    if (mx < x0 || mx > x0 + w || my < y0 || my > y0 + h) return;
+
+    int item_h = 28;
+    int idx = (my - y0 - 4) / item_h;
+    if (idx < 0 || idx > 2) return;
+
+    switch (idx) {
+    case 0: pending_dialog = PENDING_LOAD_FILE; break;
+    case 1: playlist_editor_open = 1; break;
+    case 2: SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); break;
+    }
+    menu_open = 0;
+}
+
+static void handle_main_click(int mx, int my, int clicks, int mod) {
+    (void)clicks; (void)mod;
+
+    /* Popup first: it overlaps everything else. */
+    if (menu_open == 1) {
+        int x0 = MENU_FILE_X, y0 = MENU_BAR_H, w = 150, h = 90;
+        if (mx >= x0 && mx <= x0 + w && my >= y0 && my <= y0 + h) {
+            handle_file_menu_popup_click(mx, my);
             return;
         }
+        menu_open = 0;
+    }
+
+    /* Menu items: they live in the menu box, which is vertically centered
+       against the taller icon box. */
+    /* Menu items: menu box is now flush with the top of the strip. */
+    int mbox_y = 0;
+    if (my >= mbox_y && my < mbox_y + MENU_H) {
+        if (mx >= MENU_FILE_X && mx <= MENU_FILE_X + MENU_FILE_W) {
+            menu_open = (menu_open == 1) ? 0 : 1;
+            return;
+        }
+        if (mx >= MENU_INFO_X && mx <= MENU_INFO_X + MENU_INFO_W) {
+            info_dialog_open = !info_dialog_open;
+            return;
+        }
+        if (mx >= MENU_MINI_X && mx <= MENU_MINI_X + MENU_MINI_W) {
+            mini_mode = !mini_mode;
+            SDL_SetWindowSize(g_window,
+                              mini_mode ? MINI_W : g_settings.window_w,
+                              mini_mode ? MINI_H : g_settings.window_h);
+            return;
         }
     }
 
-    int xs[PL_BTN_COUNT], ws[PL_BTN_COUNT];
-    int toolbar_y = gui_playlist_toolbar_layout(xs, ws);
-    int list_y = toolbar_y + PL_BTN_H + PL_PAD;
-    int list_h = EDITOR_H - list_y - PL_PAD;
-    SDL_Rect lbg = {PL_PAD, list_y, EDITOR_W - 2 * PL_PAD, list_h};
-    if (mx >= lbg.x && mx <= lbg.x + lbg.w && my >= lbg.y && my <= lbg.y + lbg.h) {
-        int row = (my - lbg.y - 2) / PL_ROW_H;
-        int view_idx = playlist_scroll + row;
-        if (view_idx >= 0 && view_idx < playlist_view_count) {
-            int p_idx = playlist_view[view_idx];
-            int shift = (mod & KMOD_SHIFT);
-            int ctrl = (mod & KMOD_CTRL);
-            int was_focus = (p_idx == playlist_focus);
+    if (info_dialog_open) { info_dialog_open = 0; return; }
 
-            if (shift && playlist_anchor >= 0) {
-                int anchor_view = -1;
-                for (int v = 0; v < playlist_view_count; ++v) {
-                    if (playlist_view[v] == playlist_anchor) {
-                        anchor_view = v;
-                        break;
-                    }
-                }
-                if (anchor_view >= 0) {
-                    int first = anchor_view < view_idx ? anchor_view : view_idx;
-                    int last = anchor_view > view_idx ? anchor_view : view_idx;
-                    memset(playlist_selected, 0, sizeof(playlist_selected));
-                    for (int v = first; v <= last; ++v)
-                        playlist_selected[playlist_view[v]] = 1;
-                } else {
-                    memset(playlist_selected, 0, sizeof(playlist_selected));
-                    playlist_selected[p_idx] = 1;
-                    playlist_anchor = p_idx;
-                }
-                playlist_focus = p_idx;
-            } else if (ctrl) {
-                playlist_selected[p_idx] = !playlist_selected[p_idx];
-                playlist_focus = p_idx;
-                playlist_anchor = p_idx;
-            } else {
-                for (int i = 0; i < playlist_count; i++) playlist_selected[i] = 0;
-                playlist_selected[p_idx] = 1;
-                playlist_focus = p_idx;
-                playlist_anchor = p_idx;
-            }
+    if (mini_mode) {
+        if (hit_mini_trackbar(mx, my)) {
+            dragging_pos = 1;
+            drag_pos_value = gui_mini_pos_from_mouse(mx);
+            apply_seek_fraction(drag_pos_value);
+            return;
+        }
+        int b = gui_mini_hit_btn_idx(mx, my);
+        if (b >= 0) { transport_action(b); return; }
+    } else {
+        if (hit_full_trackbar(mx, my)) {
+            int stat_x = 340;
+            int stat_w = PANEL_X + PANEL_W - stat_x;
+            if (stat_w < 1) stat_w = 1;
+            dragging_pos = 1;
+            drag_pos_value = gui_full_pos_from_mouse(stat_x, stat_w, mx);
+            apply_seek_fraction(drag_pos_value);
+            return;
+        }
+        int b = gui_full_hit_btn_idx(mx, my);
+        if (b >= 0) { transport_action(b); return; }
+    }
+}
 
-            if (clicks >= 2 || (was_focus && clicks == 1)) {
-                LOG("editor: loading %s\n", playlist[p_idx].path);
-                if (load_module(playlist[p_idx].path)) {
-                    playlist_focus = p_idx;
-                    playlist_anchor = p_idx;
-                } else {
-                    LOG("editor: load_module failed for %s\n", playlist[p_idx].path);
+/* ---------------- Config plumbing ---------------- */
+
+static void config_reload_and_apply(void) {
+    int old_sort = g_settings.playlist_sort_mode;
+    int old_w    = g_settings.window_w;
+    int old_h    = g_settings.window_h;
+
+    config_load(g_config_path);
+    apply_verbose_level();
+
+    if (g_settings.playlist_sort_mode != old_sort) {
+        playlist_sort_mode = g_settings.playlist_sort_mode;
+        playlist_rebuild_view();
+    }
+
+    if (g_main_rend && (g_settings.window_w != old_w ||
+                        g_settings.window_h != old_h)) {
+        SDL_SetWindowSize(g_window, g_settings.window_w, g_settings.window_h);
+    }
+}
+
+static void config_watch_init(void) {
+    if (g_config_path[0] == '\0') return;
+    watch_add(g_config_path, 0, WATCH_CONFIG);
+}
+
+static void handle_inotify(void) {
+    if (inotify_fd < 0) return;
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    for (;;) {
+        ssize_t n = read(inotify_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (char *p = buf; p < buf + n; ) {
+            struct inotify_event *ev = (struct inotify_event *)p;
+            int idx = -1;
+            for (int i = 0; i < watch_table_count; i++)
+                if (watch_table[i].used && watch_table[i].wd == ev->wd) { idx = i; break; }
+            if (idx >= 0 && watch_table[idx].kind == WATCH_CONFIG) {
+                uint32_t m = ev->mask;
+                if (m & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+                    g_config_ignore_next_write = 1;
+                    config_save(g_config_path);
+                    watch_remove_index(idx);
+                    config_watch_init();
+                } else if (m & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_MODIFY)) {
+                    if (g_config_ignore_next_write) g_config_ignore_next_write = 0;
+                    else config_reload_and_apply();
                 }
             }
+            p += sizeof(struct inotify_event) + ev->len;
         }
     }
 }
 
 static void create_editor_window(void) {
     if (g_editor_win) return;
-    g_editor_win = SDL_CreateWindow("Deez - Playlist",
+    g_editor_win = SDL_CreateWindow("Playlist",
                                     SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    EDITOR_W, EDITOR_H, 0);
-    if (!g_editor_win) {
-        LOG("SDL_CreateWindow (editor) failed: %s\n", SDL_GetError());
-        playlist_editor_open = 0;
-        return;
-    }
-    g_editor_rend = SDL_CreateRenderer(g_editor_win, -1, SDL_RENDERER_ACCELERATED);
-    if (!g_editor_rend) {
-        LOG("SDL_CreateRenderer (editor) failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(g_editor_win);
-        g_editor_win = NULL;
-        playlist_editor_open = 0;
-        return;
-    }
-    playlist_editor_scroll_to_focus();
+                                    EDITOR_W, EDITOR_H, SDL_WINDOW_SHOWN);
+    if (!g_editor_win) return;
+    g_editor_rend = SDL_CreateRenderer(g_editor_win, -1,
+                                       SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!g_editor_rend)
+        g_editor_rend = SDL_CreateRenderer(g_editor_win, -1, SDL_RENDERER_SOFTWARE);
 }
 
 static void destroy_editor_window(void) {
     if (g_editor_rend) { SDL_DestroyRenderer(g_editor_rend); g_editor_rend = NULL; }
-    if (g_editor_win)  { SDL_DestroyWindow(g_editor_win);   g_editor_win  = NULL; }
+    if (g_editor_win)  { SDL_DestroyWindow(g_editor_win);  g_editor_win = NULL; }
 }
 
-static void render_frame(void) {
-    struct xmp_module_info mi;
-    struct xmp_frame_info fi;
-    memset(&mi, 0, sizeof(mi));
-    memset(&fi, 0, sizeof(fi));
-
-    PlayerState ps;
-    /* Take a short, consistent snapshot. Do not hold the audio lock while
-       drawing or presenting; a vsync wait must not starve the audio callback. */
-    if (dev) SDL_LockAudioDevice(dev);
-    if (current_backend == BACKEND_XMP && ctx) {
-        xmp_get_module_info(ctx, &mi);
-        xmp_get_frame_info(ctx, &fi);
-    }
-    build_player_state(&ps, &mi, &fi);
-    memcpy(vis_render_buffer, vis_buffer, sizeof(vis_render_buffer));
-    memcpy(channel_peak_render, channel_peak, sizeof(channel_peak_render));
-    if (dev) SDL_UnlockAudioDevice(dev);
-
-    if (mini_mode) gui_draw_mini_player(g_main_rend, &ps);
-    else           gui_draw_full_tracker(g_main_rend, &ps);
-
-    if (info_dialog_open) gui_draw_info_dialog(g_main_rend);
-
-    SDL_RenderPresent(g_main_rend);
-
-    if (g_editor_rend) {
-        gui_draw_playlist_editor_window(g_editor_rend);
-        SDL_RenderPresent(g_editor_rend);
-    }
-}
-
-static void handle_keydown(SDL_Keycode key) {
-    switch (key) {
-    case SDLK_ESCAPE:
-        if (playlist_editor_open) { playlist_editor_open = 0; break; }
-        if (info_dialog_open) info_dialog_open = 0;
-        else if (menu_open) menu_open = 0;
-        break;
-    case SDLK_m:
-        menu_open = (menu_open == 1) ? 0 : 1;
-        break;
-    case SDLK_i:
-        info_dialog_open = !info_dialog_open;
-        break;
-    case SDLK_l:
-        pending_dialog = PENDING_LOAD_FILE;
-        break;
-    case SDLK_p:
-        playlist_editor_open = !playlist_editor_open;
-        break;
-    case SDLK_TAB:
-        mini_mode = !mini_mode;
-        break;
-    case SDLK_SPACE:
-        if (is_playing) {
-            paused = !paused;
-            SDL_PauseAudioDevice(dev, paused ? 1 : 0);
-        }
-        break;
-    case SDLK_r:
-        if (current_backend == BACKEND_XMP && ctx) {
-            SDL_LockAudioDevice(dev);
-            xmp_restart_module(ctx);
-            SDL_UnlockAudioDevice(dev);
-        } else if (current_backend == BACKEND_FFMPEG && is_playing) {
-            ffp_seek(0.0);
-        }
-        break;
-    case SDLK_s:
-        stop_and_unload();
-        break;
-    case SDLK_q:
-        if (menu_open) menu_open = 0;
-        break;
-    default: break;
-    }
-}
-
-static void seek_to(double seconds) {
-    if (current_backend == BACKEND_FFMPEG) {
-        ffp_seek(seconds);
-    } else if (current_backend == BACKEND_XMP && ctx) {
-        SDL_LockAudioDevice(dev);
-        xmp_seek_time(ctx, (int)(seconds * 1000));
-        SDL_UnlockAudioDevice(dev);
-    }
-}
-
-static double current_total_time(void) {
-    if (current_backend == BACKEND_FFMPEG) return ffp_duration();
-    if (current_backend == BACKEND_XMP && ctx) {
-        struct xmp_frame_info fi;
-        xmp_get_frame_info(ctx, &fi);
-        return fi.total_time / 1000.0;
-    }
-    return 0.0;
-}
-
-static void handle_main_mousedown(SDL_Event *e) {
-    int mx = e->button.x, my = e->button.y;
-
-    if (info_dialog_open) { info_dialog_open = 0; return; }
-
-    if (e->button.y <= MENU_H) {
-        if (mx >= MENU_FILE_X && mx <= MENU_FILE_X + MENU_FILE_W) {
-            menu_open = (menu_open == 1) ? 0 : 1;
-            return;
-        }
-        if (mx >= MENU_INFO_X && mx <= MENU_INFO_X + MENU_INFO_W) {
-            info_dialog_open = !info_dialog_open; menu_open = 0; return;
-        }
-        if (mx >= MENU_MINI_X && mx <= MENU_MINI_X + MENU_MINI_W) {
-            mini_mode = !mini_mode; menu_open = 0; return;
-        }
-    }
-
-    if (menu_open == 1) {
-        int dy0 = MENU_H + 4;
-        if (mx >= MENU_FILE_X + 1 && mx <= MENU_FILE_X + 149 &&
-            my >= dy0 && my < dy0 + 30) {
-            menu_open = 0; pending_dialog = PENDING_LOAD_FILE; return;
-        }
-        int dy1 = dy0 + 30;
-        if (mx >= MENU_FILE_X + 1 && mx <= MENU_FILE_X + 149 &&
-            my >= dy1 && my < dy1 + 30) {
-            menu_open = 0;
-            playlist_editor_open = 1;
-            return;
-        }
-        int dy2 = dy1 + 30;
-        if (mx >= MENU_FILE_X + 1 && mx <= MENU_FILE_X + 149 &&
-            my >= dy2 && my < dy2 + 26) {
-            SDL_Event q; memset(&q, 0, sizeof(q));
-            q.type = SDL_QUIT;
-            SDL_PushEvent(&q);
-            menu_open = 0;
-            return;
-        }
-        menu_open = 0;
-    }
-
-    if (mini_mode) {
-        if (gui_mini_hit_position_trackbar(mx, my)) {
-            dragging_mini_pos = 1;
-            double total = current_total_time();
-            if (total > 0) {
-                int usable = MINI_TRACKBAR_W - PROG_GRIP_W;
-                if (usable < 1) usable = 1;
-                double pos = clamp01((double)(mx - MINI_TRACKBAR_X) / usable);
-                seek_to(pos * total);
-            }
-            return;
-        }
-        int btn = gui_mini_hit_btn_idx(mx, my);
-        if (btn >= 0) { transport_action(btn); return; }
-        return;
-    }
-
-    int tx, tw;
-    gui_pos_track_bounds(340, PANEL_X + PANEL_W - 340, &tx, &tw);
-    int base_y = gui_pos_origin_y(STAT_Y);
-    if (mx >= tx && mx <= tx + tw && my >= base_y && my <= base_y + PROG_GRIP_H) {
-        dragging_pos = 1;
-        double total = current_total_time();
-        if (total > 0) {
-            int usable = tw - PROG_GRIP_W;
-            if (usable < 1) usable = 1;
-            double pos = clamp01((double)(mx - tx) / usable);
-            seek_to(pos * total);
-        }
-        return;
-    }
-
-    int btn = gui_full_hit_btn_idx(mx, my);
-    if (btn >= 0) { transport_action(btn); return; }
-}
-
-static void handle_main_mousemotion(SDL_Event *e) {
-    mouse_x = e->motion.x;
-    mouse_y = e->motion.y;
-
-    if (dragging_pos || dragging_mini_pos) {
-        double total = current_total_time();
-        if (total <= 0) return;
-
-        int track_x, usable;
-        if (dragging_mini_pos) {
-            track_x = MINI_TRACKBAR_X;
-            usable = MINI_TRACKBAR_W - PROG_GRIP_W;
-        } else {
-            int tw;
-            gui_pos_track_bounds(340, PANEL_X + PANEL_W - 340, &track_x, &tw);
-            usable = tw - PROG_GRIP_W;
-        }
-        if (usable < 1) usable = 1;
-        double pos = clamp01((double)(mouse_x - track_x) / usable);
-        seek_to(pos * total);
-    }
-}
-
-static void handle_main_mouseup(SDL_Event *e) {
-    (void)e;
-    dragging_pos = 0;
-    dragging_mini_pos = 0;
+static void print_usage(const char *argv0) {
+    printf("Usage: %s [options] [file]\n"
+           "Options:\n"
+           "  -h, --help          Show this help and exit\n"
+           "  -c, --config PATH   Use PATH as the config file\n"
+           "  -d, --debug         Enable debug logging (overrides config)\n"
+           "  -s, --set NAME=VAL  Override a config item (repeatable)\n"
+           "  -v, --version       Print version and exit\n"
+           "  file                Audio file or module to play on startup\n",
+           argv0);
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    const char *cli_config = NULL;
+    const char *cli_file   = NULL;
+    int  cli_debug = 0;
+    struct { char *name; char *value; } overrides[32];
+    int  override_count = 0;
 
-    /* GTK must claim the X11 display BEFORE SDL, per native_dialog.h. */
-    if (!nd_init()) {
-        fprintf(stderr, "warning: GTK init failed; file dialogs will be unavailable\n");
+    static const struct option long_opts[] = {
+        {"help",    no_argument,       0, 'h'},
+        {"config",  required_argument, 0, 'c'},
+        {"debug",   no_argument,       0, 'd'},
+        {"set",     required_argument, 0, 's'},
+        {"version", no_argument,       0, 'v'},
+        {0, 0, 0, 0}
+    };
+
+    int opt;
+    while ((opt = getopt_long(argc, argv, "hc:ds:v", long_opts, NULL)) != -1) {
+        switch (opt) {
+        case 'h': print_usage(argv[0]); return 0;
+        case 'v': printf("deez\n"); return 0;
+        case 'c': cli_config = optarg; break;
+        case 'd': cli_debug = 1; break;
+        case 's': {
+            char *eq = strchr(optarg, '=');
+            if (!eq) { fprintf(stderr, "--set requires NAME=VALUE\n"); return 2; }
+            if (override_count >= (int)(sizeof(overrides)/sizeof(overrides[0]))) {
+                fprintf(stderr, "--set: too many overrides\n"); return 2;
+            }
+            char *nbuf = strndup(optarg, (size_t)(eq - optarg));
+            char *vbuf = strdup(eq + 1);
+            if (!nbuf || !vbuf) { free(nbuf); free(vbuf); return 2; }
+            overrides[override_count].name  = nbuf;
+            overrides[override_count].value = vbuf;
+            override_count++;
+            break;
+        }
+        default: print_usage(argv[0]); return 2;
+        }
+    }
+    if (optind < argc) cli_file = argv[optind];
+
+    settings_register();
+
+    if (cli_config) {
+        snprintf(g_config_path, sizeof(g_config_path), "%s", cli_config);
+    } else {
+        settings_default_config_path(g_config_path, sizeof(g_config_path));
+    }
+    snprintf(g_settings.config_path, sizeof(g_settings.config_path), "%s", g_config_path);
+
+    int load_rc = config_load(g_config_path);
+    if (load_rc < 0) {
+        fprintf(stderr, "warning: could not load config %s\n", g_config_path);
+    } else if (load_rc > 0 && g_settings.debug_mode) {
+        fprintf(stderr, "created default config at %s\n", g_config_path);
     }
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
-        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+    if (cli_debug) g_settings.debug_mode = 1;
+    for (int i = 0; i < override_count; i++) {
+        int rc = config_set(overrides[i].name, overrides[i].value);
+        if (rc == -1)
+            fprintf(stderr, "unknown config item: %s\n", overrides[i].name);
+        else if (rc == -2)
+            fprintf(stderr, "bad value for %s: %s\n",
+                    overrides[i].name, overrides[i].value);
+    }
+    apply_verbose_level();
+
+    for (int i = 0; i < override_count; i++) {
+        free(overrides[i].name);
+        free(overrides[i].value);
+    }
+
+    playlist_sort_mode = g_settings.playlist_sort_mode;
+
+    mini_mode = g_settings.start_mini ? 1 : 0;
+
+    ffp_init(g_settings.sample_rate, 2);
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
 
-    SDL_AudioSpec want, have;
-    memset(&want, 0, sizeof(want));
-    want.freq = SAMPLE_RATE;
-    want.format = AUDIO_S16SYS;
-    want.channels = 2;
-    want.samples = BUFFER_SIZE;
-    want.callback = audio_callback;
+    int win_w = mini_mode ? MINI_W : g_settings.window_w;
+    int win_h = mini_mode ? MINI_H : g_settings.window_h;
 
-    dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (!dev) {
-        fprintf(stderr, "SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
-        SDL_Quit();
-        return 1;
-    }
-    LOG("audio opened: have.freq=%d have.channels=%d\n", have.freq, have.channels);
-
-    SDL_SetHint(SDL_HINT_APP_NAME, "deez");
-
-    int win_w = MINI_W, win_h = MINI_H;
-    g_window = SDL_CreateWindow("Deez - Audio player",
+    g_window = SDL_CreateWindow(" deez ",
                                 SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                win_w, win_h, 0);
+                                win_w, win_h, SDL_WINDOW_SHOWN);
     if (!g_window) {
-        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_CloseAudioDevice(dev);
+        fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
+
     g_main_rend = SDL_CreateRenderer(g_window, -1,
                                      SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!g_main_rend)
         g_main_rend = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
     if (!g_main_rend) {
-        fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         SDL_DestroyWindow(g_window);
-        SDL_CloseAudioDevice(dev);
         SDL_Quit();
         return 1;
     }
 
     load_app_icon(g_main_rend);
-    apply_verbose_level();
 
-    ffp_init(SAMPLE_RATE, 2);
+    SDL_AudioSpec want = {0}, have = {0};
+    want.freq     = g_settings.sample_rate;
+    want.format   = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples  = (Uint16)g_settings.buffer_size;
+    want.callback = audio_callback;
+
+    dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (dev == 0) {
+        fprintf(stderr, "SDL_OpenAudioDevice: %s\n", SDL_GetError());
+        SDL_DestroyRenderer(g_main_rend);
+        SDL_DestroyWindow(g_window);
+        SDL_Quit();
+        return 1;
+    }
 
     watch_init();
+    playlist_migrate_legacy();
+    migrate_legacy_sort_and_last();
     playlist_load_sort_mode();
     playlist_load_from_disk();
-    load_last_played();
 
-    LOG("playlist_count=%d playlist_view_count=%d\n",
-        playlist_count, playlist_view_count);
-
-    if (playlist_count > 0) {
-        if (!load_last_played_if_in_playlist()) {
-            LOG("startup: last-played failed or absent, trying first playlist item\n");
-            if (!load_first_playlist_item())
-                LOG("startup: no playlist item could be loaded\n");
-        }
+    if (cli_file) {
+        if (!load_module(cli_file))
+            LOG("failed to load %s from command line\n", cli_file);
     } else {
-        LOG("startup: playlist is empty\n");
+        if (!load_last_played_if_in_playlist())
+            load_first_playlist_item();
     }
-    LOG("startup complete: is_playing=%d backend=%d\n", is_playing, current_backend);
 
-    if (is_playing) SDL_PauseAudioDevice(dev, 0);
+    config_watch_init();
+
+    Uint32 fps_last_ms = SDL_GetTicks();
+    int    fps_frames  = 0;
+    int    fps_value   = 0;
 
     int running = 1;
-    int prev_editor_open = 0;
-
     while (running) {
+        handle_inotify();
+
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            Uint32 which = (e.type == SDL_WINDOWEVENT)
-                         ? e.window.windowID
-                         : (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP)
-                         ? e.button.windowID
-                         : (e.type == SDL_MOUSEMOTION)
-                         ? e.motion.windowID
-                         : (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP)
-                         ? e.key.windowID
-                         : 0;
-
-            int is_editor_event = (g_editor_win &&
-                                   which == SDL_GetWindowID(g_editor_win));
-
-            switch (e.type) {
-            case SDL_QUIT:
-                if (is_editor_event) {
-                    if (playlist_editor_open) playlist_editor_open = 0;
-                } else {
-                    running = 0;
-                }
-                break;
-
-            case SDL_WINDOWEVENT:
-                if (is_editor_event && e.window.event == SDL_WINDOWEVENT_CLOSE) {
+            if (e.type == SDL_QUIT) { running = 0; break; }
+            if (e.type == SDL_WINDOWEVENT &&
+                e.window.event == SDL_WINDOWEVENT_CLOSE) {
+                if (g_editor_win && e.window.windowID == SDL_GetWindowID(g_editor_win)) {
                     playlist_editor_open = 0;
-                } else if (!is_editor_event && e.window.event == SDL_WINDOWEVENT_CLOSE) {
+                } else {
                     running = 0;
                 }
-                break;
-
-            case SDL_KEYDOWN:
-                if (!is_editor_event) {
-                    if (e.key.keysym.sym == SDLK_q && (e.key.keysym.mod & KMOD_ALT)) {
-                        running = 0; break;
+                continue;
+            }
+            if (e.type == SDL_MOUSEMOTION) {
+                mouse_x = e.motion.x;
+                mouse_y = e.motion.y;
+                /* Live-update seek while dragging a trackbar. */
+                if (dragging_pos && left_mouse_down) {
+                    if (mini_mode) {
+                        drag_pos_value = gui_mini_pos_from_mouse(mouse_x);
+                    } else {
+                        int stat_x = 340;
+                        int stat_w = PANEL_X + PANEL_W - stat_x;
+                        if (stat_w < 1) stat_w = 1;
+                        drag_pos_value = gui_full_pos_from_mouse(stat_x, stat_w, mouse_x);
                     }
-                    if (e.key.keysym.sym == SDLK_q && menu_open) { menu_open = 0; break; }
-                    if (e.key.keysym.sym == SDLK_q && !menu_open && !info_dialog_open) {
-                        running = 0; break;
-                    }
-                    handle_keydown(e.key.keysym.sym);
+                    apply_seek_fraction(drag_pos_value);
                 }
-                break;
-
-            case SDL_MOUSEBUTTONDOWN:
-                if (e.button.button != SDL_BUTTON_LEFT) break;
+            }
+            if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
                 left_mouse_down = 1;
-                if (is_editor_event) {
+                mouse_x = e.button.x;
+                mouse_y = e.button.y;
+                if (playlist_editor_open && g_editor_win &&
+                    e.button.windowID == SDL_GetWindowID(g_editor_win)) {
                     playlist_editor_handle_click(e.button.x, e.button.y,
-                                                 e.button.clicks, SDL_GetModState());
-                } else {
-                    handle_main_mousedown(&e);
+                                                 e.button.clicks, 0);
+                } else if (!g_editor_win ||
+                           e.button.windowID != SDL_GetWindowID(g_editor_win)) {
+                    handle_main_click(e.button.x, e.button.y,
+                                      e.button.clicks, 0);
                 }
-                break;
-
-            case SDL_MOUSEMOTION:
-                if (is_editor_event) {
-                    mouse_x = e.motion.x;
-                    mouse_y = e.motion.y;
-                } else {
-                    handle_main_mousemotion(&e);
+            }
+            if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
+                left_mouse_down = 0;
+                dragging_pos = 0;
+            }
+            if (e.type == SDL_KEYDOWN) {
+                switch (e.key.keysym.sym) {
+                case SDLK_ESCAPE:
+                    if (info_dialog_open) { info_dialog_open = 0; break; }
+                    if (menu_open) { menu_open = 0; break; }
+                    running = 0;
+                    break;
+                case SDLK_SPACE:
+                    transport_action(is_playing && !paused ? 2 : 1);
+                    break;
+                case SDLK_s:
+                    transport_action(2);
+                    break;
+                case SDLK_TAB:
+                    mini_mode = !mini_mode;
+                    SDL_SetWindowSize(g_window,
+                                      mini_mode ? MINI_W : g_settings.window_w,
+                                      mini_mode ? MINI_H : g_settings.window_h);
+                    break;
+                case SDLK_m: menu_open = !menu_open; break;
+                case SDLK_p: playlist_editor_open = !playlist_editor_open; break;
+                case SDLK_i: info_dialog_open = !info_dialog_open; break;
+                default: break;
                 }
-                break;
-
-            case SDL_MOUSEBUTTONUP:
-                if (e.button.button == SDL_BUTTON_LEFT) {
-                    left_mouse_down = 0;
-                    if (!is_editor_event)
-                        handle_main_mouseup(&e);
-                }
-                break;
-
-            default: break;
             }
         }
 
-        /* Wait for the physical mouse release as well as draining SDL's event
-           queue. SDL may still own the pointer grab after MOUSEBUTTONDOWN. */
-        if (pending_dialog != PENDING_NONE && !left_mouse_down) {
+        if (!left_mouse_down && pending_dialog != PENDING_NONE) {
             enum PendingDialog which = pending_dialog;
             pending_dialog = PENDING_NONE;
-            switch (which) {
-            case PENDING_LOAD_FILE:  pick_and_load_module();         break;
-            case PENDING_LOAD_FILES: playlist_add_files_via_dialog(); break;
-            case PENDING_ADD_FOLDER: playlist_add_folder_via_dialog(); break;
-            default: break;
+            dialog_begin();
+            if (which == PENDING_LOAD_FILE) {
+                char picked[PATH_MAX];
+                if (native_dialog_open_file("Open audio file", picked, sizeof(picked))) {
+                    load_module(picked);
+                }
+            } else if (which == PENDING_LOAD_FILES) {
+                char *paths[256];
+                int n = native_dialog_open_files("Add files", paths, 256);
+                for (int i = 0; i < n; i++) { playlist_add_path(paths[i]); free(paths[i]); }
+            } else if (which == PENDING_ADD_FOLDER) {
+                char folder[PATH_MAX];
+                if (native_dialog_open_folder("Add folder", folder, sizeof(folder))) {
+                    playlist_add_folder_recursive(folder);
+                    playlist_rebuild_view();
+                    playlist_save_to_disk();
+                    watch_resync_playlist();
+                }
             }
+            dialog_end();
         }
 
-        if (playlist_editor_open && !prev_editor_open) {
-            create_editor_window();
-        } else if (!playlist_editor_open && prev_editor_open) {
-            destroy_editor_window();
+        if (playlist_editor_open && !g_editor_win) create_editor_window();
+
+        struct xmp_module_info mi;
+        struct xmp_frame_info  fi;
+        memset(&mi, 0, sizeof(mi));
+        memset(&fi, 0, sizeof(fi));
+        if (current_backend == BACKEND_XMP && ctx && is_playing) {
+            xmp_get_module_info(ctx, &mi);
+            xmp_get_frame_info(ctx, &fi);
         }
-        prev_editor_open = playlist_editor_open;
 
-        int want_w = mini_mode ? MINI_W : WIN_W;
-        int want_h = mini_mode ? MINI_H : WIN_H;
-        int cw, ch;
-        SDL_GetWindowSize(g_window, &cw, &ch);
-        if (cw != want_w || ch != want_h)
-            SDL_SetWindowSize(g_window, want_w, want_h);
+        for (int i = 0; i < 4; i++) channel_peak_render[i] = channel_peak[i];
+        memcpy(vis_render_buffer, vis_buffer, sizeof(vis_render_buffer));
 
-        nd_pump();
-        render_frame();
-        SDL_Delay(16);
+        PlayerState ps;
+        build_player_state(&ps, &mi, &fi);
+
+        SDL_SetRenderDrawColor(g_main_rend, 70, 85, 110, 255);
+        SDL_RenderClear(g_main_rend);
+
+        if (mini_mode) gui_draw_mini_player(g_main_rend, &ps);
+        else           gui_draw_full_tracker(g_main_rend, &ps);
+
+        if (info_dialog_open) gui_draw_info_dialog(g_main_rend);
+
+        if (g_settings.show_fps) {
+            Uint32 now = SDL_GetTicks();
+            fps_frames++;
+            if (now - fps_last_ms >= 500) {
+                fps_value = (int)(fps_frames * 1000.0 / (now - fps_last_ms) + 0.5);
+                fps_frames = 0;
+                fps_last_ms = now;
+            }
+            gui_draw_fps_overlay(g_main_rend, fps_value);
+        }
+
+        SDL_RenderPresent(g_main_rend);
+
+        if (playlist_editor_open && g_editor_rend) {
+            gui_draw_playlist_editor_window(g_editor_rend);
+            SDL_RenderPresent(g_editor_rend);
+        }
+        if (!playlist_editor_open && g_editor_win) destroy_editor_window();
+
+        SDL_Delay(1);
     }
 
-    destroy_editor_window();
     stop_and_unload();
-    ffp_shutdown();
     watch_shutdown();
-
-    if (ctx) {
-        xmp_end_player(ctx);
-        xmp_release_module(ctx);
-        xmp_free_context(ctx);
-        ctx = NULL;
-    }
-
+    destroy_editor_window();
     if (g_icon_tex) SDL_DestroyTexture(g_icon_tex);
+    SDL_CloseAudioDevice(dev);
     SDL_DestroyRenderer(g_main_rend);
     SDL_DestroyWindow(g_window);
-    /* Stop callbacks before destroying resources they can access. */
-    if (dev) SDL_CloseAudioDevice(dev);
+    ffp_shutdown();
     SDL_Quit();
-
     return 0;
 }

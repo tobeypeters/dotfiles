@@ -5,7 +5,32 @@
 #include <xmp.h>
 #include <limits.h>
 
+/* Menu-item box height (text row). */
 #define MENU_H     24
+
+/* Icon box size. */
+#define ICON_BOX_W 28
+#define ICON_BOX_H 28
+
+/* Overall menu strip height — whichever of the two boxes is taller. */
+#define MENU_BAR_H (ICON_BOX_H > MENU_H ? ICON_BOX_H : MENU_H)
+
+/* Icon within its box. */
+#define ICON_SIZE     32
+#define ICON_X        ((ICON_BOX_W - ICON_SIZE) / 2)
+#define ICON_Y        ((ICON_BOX_H - ICON_SIZE) / 2)
+
+/* Menu box start (right edge of the icon box). */
+#define MENU_BOX_X    ICON_BOX_W
+
+/* Menu item hit rectangles. */
+#define MENU_FILE_X   (MENU_BOX_X + 4)
+#define MENU_FILE_W   80
+#define MENU_INFO_X   (MENU_FILE_X + MENU_FILE_W + 4)
+#define MENU_INFO_W   72
+#define MENU_MINI_X   (MENU_INFO_X + MENU_INFO_W + 4)
+#define MENU_MINI_W   80
+
 #define INFO_H     100
 #define STAT_H     100
 #define SCOPE_W    224
@@ -24,7 +49,7 @@
 #define GAP        8
 #define WIN_W      (PANEL_X + PANEL_W + GAP)
 
-#define INFO_Y     (MENU_H + GAP)
+#define INFO_Y     (MENU_BAR_H + GAP)
 #define STAT_Y     INFO_Y
 #define SCOPE_Y    (INFO_Y + INFO_H + GAP)
 #define VU_GAP     8
@@ -48,12 +73,12 @@
 #define MINI_ICON_BTN     32
 #define MINI_ICON_GAP     8
 #define MINI_TIME_SCALE   3
-#define MINI_W            (MINI_PAD + MINI_STATUS_W + MINI_PAD + 260 + MINI_PAD)
-#define MINI_TITLE_X      (MINI_PAD + MINI_STATUS_W + MINI_PAD)
+#define MINI_W            (ICON_BOX_W + MENU_BOX_X + MINI_PAD + MINI_STATUS_W + MINI_PAD + 260 + MINI_PAD)
+#define MINI_TITLE_X      (MENU_BOX_X + MINI_PAD + MINI_STATUS_W + MINI_PAD)
 #define MINI_TITLE_W      (MINI_W - MINI_TITLE_X - MINI_PAD)
 #define MINI_TRACKBAR_X   MINI_PAD
 #define MINI_TRACKBAR_W   (MINI_W - 2 * MINI_PAD)
-#define MINI_TRACKBAR_Y   (MENU_H + MINI_PAD + MINI_STATUS_H + MINI_PAD)
+#define MINI_TRACKBAR_Y   (MENU_BAR_H + MINI_PAD + MINI_STATUS_H + MINI_PAD)
 #define MINI_BTN_TOP      (MINI_TRACKBAR_Y + PROG_GRIP_H + MINI_PAD)
 #define MINI_H            (MINI_BTN_TOP + MINI_ICON_BTN + MINI_PAD)
 
@@ -79,20 +104,6 @@
 /* Playlist editor window (its own SDL_Window). */
 #define EDITOR_W     640
 #define EDITOR_H     520
-
-/* App icon in the menu bar. */
-#define ICON_SIZE     16
-#define ICON_X        10
-#define ICON_Y        4
-#define ICON_GAP      8
-
-/* Menu item hit rectangles (in window coords). */
-#define MENU_FILE_X   (ICON_X + ICON_SIZE + ICON_GAP)
-#define MENU_FILE_W   80
-#define MENU_INFO_X   (MENU_FILE_X + MENU_FILE_W + 4)
-#define MENU_INFO_W   72
-#define MENU_MINI_X   (MENU_INFO_X + MENU_INFO_W + 4)
-#define MENU_MINI_W   80
 
 typedef struct {
     char path[PLAYLIST_PATH_MAX];
@@ -159,6 +170,10 @@ int  gui_pos_origin_y(int stat_y);
 void gui_draw_full_position_indicator(SDL_Renderer *r, int stat_x, int stat_w, float progress);
 void gui_draw_position_trackbar(SDL_Renderer *r, int track_x, int track_w, int base_y, float progress);
 
+/* Position-trackbar input: convert a window-x click to normalized [0,1]. */
+float gui_mini_pos_from_mouse(int mx);
+float gui_full_pos_from_mouse(int stat_x, int stat_w, int mx);
+
 typedef struct {
     Backend backend;
     int     is_playing;
@@ -185,9 +200,8 @@ typedef struct {
 void gui_draw_mini_player(SDL_Renderer *r, const PlayerState *ps);
 void gui_draw_full_tracker(SDL_Renderer *r, const PlayerState *ps);
 void gui_draw_info_dialog(SDL_Renderer *r);
+void gui_draw_fps_overlay(SDL_Renderer *r, int fps);
 
-/* Draw the playlist editor into its own renderer. Coordinates are local
-   to the editor window; the window is EDITOR_W × EDITOR_H. */
 void gui_draw_playlist_editor_window(SDL_Renderer *r);
 
 int  gui_mini_hit_load(int x, int y);

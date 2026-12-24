@@ -1,27 +1,19 @@
 #ifndef NATIVE_DIALOG_H
 #define NATIVE_DIALOG_H
 
-#include <limits.h>
 #include <stddef.h>
 
-/* Initialize GTK on the main thread before SDL_Init. Returns 1 on success,
-   0 if no display is available (dialogs will then no-op). */
-int nd_init(void);
+/* Prompt the user for a single file. Returns 1 on success (path written
+   into out), 0 on cancel/error. */
+int native_dialog_open_file(const char *title, char *out, size_t outsz);
 
-/* Drain pending GTK events. Call once per frame in the main loop so
-   GTK's window teardown actually completes. Safe to call before nd_init. */
-void nd_pump(void);
+/* Prompt the user for one or more files. Returns the number written into
+   out (0 on cancel/error). Each returned path must be freed by the caller
+   with free(). out must have room for max_paths pointers. */
+int native_dialog_open_files(const char *title, char **out, int max_paths);
 
-/* Single-file module picker. Returns 1 and fills out_path on OK. */
-int nd_pick_module_file(char *out_path, size_t out_sz);
-
-/* Single-folder picker. Returns 1 and fills out_path on OK. */
-int nd_pick_folder(char *out_path, size_t out_sz);
-
-/* Multi-file module picker. Writes absolute paths to out_paths separated
-   by '\n'; sets *out_count to how many were selected. max_files caps it.
-   Returns 1 on OK with at least one file. */
-int nd_pick_module_files(char *out_paths, size_t out_sz,
-                         int *out_count, int max_files);
+/* Prompt the user for a directory. Returns 1 on success (path written
+   into out), 0 on cancel/error. */
+int native_dialog_open_folder(const char *title, char *out, size_t outsz);
 
 #endif
