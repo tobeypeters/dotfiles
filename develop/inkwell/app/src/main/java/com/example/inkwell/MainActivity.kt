@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import java.io.ByteArrayOutputStream
+import java.util.zip.ZipInputStream
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalTextToolbar
@@ -93,24 +94,47 @@ fun Library(onOpen: (String) -> Unit) {
     var exporting by remember { mutableStateOf<String?>(null) }
     fun toast(m: String) = Toast.makeText(context, m, Toast.LENGTH_LONG).show()
     fun act(work: () -> Unit) { runCatching(work).onFailure { toast("That didn’t work") }; files = signature() }
-    val exporter = rememberLauncherForActivityResult(CreateDocument("application/epub+zip")) { uri ->
+    fun send(uri: android.net.Uri?, work: (Book, java.io.OutputStream) -> Unit) {
         val n = exporting
-        if (uri != null && n != null) runCatching { writeEpub(store.load(n), context.contentResolver.openOutputStream(uri, "wt")!!) }
+        if (uri != null && n != null) runCatching { context.contentResolver.openOutputStream(uri, "wt")!!.use { work(store.load(n), it) } }
             .onSuccess { toast("Exported") }.onFailure { toast("Export failed. Try another folder.") }
+    }
+    val epubExporter = rememberLauncherForActivityResult(CreateDocument("application/epub+zip")) { send(it) { b, o -> writeEpub(b, o) } }
+    val txtExporter = rememberLauncherForActivityResult(CreateDocument("text/plain")) { send(it) { b, o -> store.exportTxt(b, o) } }
+    val zipExporter = rememberLauncherForActivityResult(CreateDocument("application/zip")) { send(it) { b, o -> store.exportBundle(b, exporting.orEmpty().substringBeforeLast('.'), o) } }
+    var pending by remember { mutableStateOf<TextImport?>(null) }
+    fun begin(p: TextImport) {
+        if (store.source("${p.base}.txt").exists()) pending = p else { store.importText(p.base, p.text, p.files, false); files = signature() }
     }
     val importer = rememberLauncherForActivityResult(OpenDocument()) { uri ->
         if (uri != null) runCatching {
             val name = context.contentResolver.query(uri, null, null, null, null)!!.use {
                 it.moveToFirst(); it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) }
-            val target = store.unique(name.substringBeforeLast('.'), if (name.endsWith(".epub", true)) "epub" else "txt")
-            store.source(target).writeBytes(context.contentResolver.openInputStream(uri)!!.use { it.readBytes() })
-            files = signature()
+            val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+            val base = name.substringBeforeLast('.')
+            when {
+                name.endsWith(".epub", true) -> { store.source(store.unique(base, "epub")).writeBytes(bytes); files = signature() }
+                name.endsWith(".zip", true) -> {
+                    val extra = linkedMapOf<String, ByteArray>()
+                    var text: ByteArray? = null
+                    var textName = base
+                    ZipInputStream(bytes.inputStream()).use { zin ->
+                        generateSequence { zin.nextEntry }.filter { !it.isDirectory }.forEach { e ->
+                            val data = zin.readBytes()
+                            val flat = e.name.substringAfterLast('/')
+                            if (!e.name.contains('/') && flat.endsWith(".txt", true)) { text = data; textName = flat.dropLast(4) } else if (flat.isNotEmpty()) extra[flat] = data
+                        }
+                    }
+                    begin(TextImport(textName, text ?: error("No text file in this zip"), extra))
+                }
+                else -> begin(TextImport(base, bytes, null))
+            }
         }.onFailure { toast("Couldn’t import that file") }
     }
     Column(Modifier.fillMaxSize().padding(32.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Your library", fontFamily = FontFamily.Serif, fontSize = 34.sp, modifier = Modifier.weight(1f))
-            OutlinedButton({ importer.launch(arrayOf("text/*", "application/epub+zip")) }) { Text("Import TXT or EPUB") }
+            OutlinedButton({ importer.launch(arrayOf("text/*", "application/epub+zip", "application/zip", "application/x-zip-compressed")) }) { Text("Import") }
             Spacer(Modifier.width(12.dp))
             Button({ val n = store.newName(); store.keep(n, Book("Untitled", "", listOf(Chapter("Chapter 1", ""))), ""); onOpen(n) }) { Text("New book") }
         }
@@ -137,13 +161,21 @@ fun Library(onOpen: (String) -> Unit) {
                         @Composable fun entry(label: String, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { menuFor = null; run() })
                         if (saved) entry("Clone") { act { store.clone(name) } }
                         if (saved && txt) entry("Clone to EPUB") { act { store.toEpub(name, false) } }
-                        entry("Export") { exporting = name; exporter.launch("${name.substringBeforeLast('.')}.epub") }
+                        entry("Export EPUB") { exporting = name; epubExporter.launch("${name.substringBeforeLast('.')}.epub") }
+                        entry("Export TXT") { exporting = name; txtExporter.launch("${name.substringBeforeLast('.')}.txt") }
+                        entry("Export ZIP (TXT + data)") { exporting = name; zipExporter.launch("${name.substringBeforeLast('.')}.zip") }
                         if (saved && txt) entry("Convert to EPUB") { act { store.toEpub(name, true) } }
                         entry(if (unsaved) "Discard changes" else "Delete") { doomed = name }
                     }
                 }
             }
         }
+    }
+    pending?.let { p ->
+        AlertDialog(onDismissRequest = { pending = null }, title = { Text("“${p.base}” is already in your library") },
+            text = { Text("Update the existing book with this file, or keep both?") },
+            confirmButton = { TextButton({ act { store.importText(p.base, p.text, p.files, true) }; pending = null }) { Text("Update") } },
+            dismissButton = { TextButton({ act { store.importText(p.base, p.text, p.files, false) }; pending = null }) { Text("Save a copy") } })
     }
     doomed?.let { n ->
         AlertDialog(onDismissRequest = { doomed = null }, title = { Text("Are you sure?") }, text = { Text("This can’t be undone.") },
@@ -490,3 +522,5 @@ private object NoToolbar : TextToolbar {
     override fun hide() {}
     override fun showMenu(rect: Rect, onCopyRequested: (() -> Unit)?, onPasteRequested: (() -> Unit)?, onCutRequested: (() -> Unit)?, onSelectAllRequested: (() -> Unit)?) {}
 }
+
+private class TextImport(val base: String, val text: ByteArray, val files: Map<String, ByteArray>?)
