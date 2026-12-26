@@ -105,19 +105,30 @@ fun AnnotatedString.Builder.runs(line: String, start: Int, mask: List<Int>, kind
     }
 }
 
-fun styled(body: String) = buildAnnotatedString {
-    val p = parse(body)
-    val lines = p.text.split("\n")
+/**
+ * Builds the styled text. A line with alignment or indent is its own paragraph. A real newline next to a paragraph would add a
+ * blank line, so those breaks use a zero-width space instead. Ordinary lines keep real newlines, so the cursor behaves normally.
+ */
+fun AnnotatedString.Builder.styledLines(lines: List<String>, mask: List<Int>, blocks: List<Int>, onBullet: (Int) -> Unit = {}) {
     var at = 0
     lines.forEachIndexed { n, line ->
-        val b = p.blocks[n]
-        withStyle(paraFor(b)) {
-            if (b and 7 == 3) append("• ")
-            runs(line, at, p.mask, b and 7, b and DROP != 0)
-            if (n < lines.lastIndex) append('\u200B') // same width as "\n", but the paragraph itself ends the line
+        val b = blocks.getOrElse(n) { 0 }
+        val own = b and (ALIGN or INDENT) != 0
+        val last = n == lines.lastIndex
+        val nextOwn = !last && blocks.getOrElse(n + 1) { 0 } and (ALIGN or INDENT) != 0
+        fun body() {
+            if (b and 7 == 3) { onBullet(at); append("• ") }
+            runs(line, at, mask, b and 7, b and DROP != 0)
+            if (!last) append(if (own || nextOwn) '\u200B' else '\n')
         }
+        if (own) withStyle(paraFor(b)) { body() } else body()
         at += line.length + 1
     }
+}
+
+fun styled(body: String) = buildAnnotatedString {
+    val p = parse(body)
+    styledLines(p.text.split("\n"), p.mask, p.blocks)
 }
 
 /** For Markdown-style marks in imported TXT files. */

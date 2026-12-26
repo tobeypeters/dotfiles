@@ -32,6 +32,9 @@ import kotlin.math.roundToInt
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import kotlinx.coroutines.launch
 
 private class Page(val chapter: Int, val start: Int, val text: AnnotatedString, val image: String? = null)
@@ -54,7 +57,7 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    var themeIdx by remember { mutableIntStateOf(prefs.getInt("theme", 0)) } // 0 = follow the system
+    var themeIdx by remember { mutableIntStateOf(prefs.getInt("theme", 0).takeIf { it <= readerThemes.size } ?: 0) } // a removed theme falls back to System // 0 = follow the system
     val theme = readerThemes[if (themeIdx == 0) (if (isSystemInDarkTheme()) 1 else 0) else themeIdx - 1].second
     val ink = theme.text
     val accent = theme.accent
@@ -247,25 +250,13 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
     }
 }
 
-private class ReaderTheme(val bg: Color, val text: Color, val accent: Color, val worn: Color? = null)
+private class ReaderTheme(val bg: Color, val text: Color, val accent: Color)
 
 private val readerThemes = listOf(
     "Light" to ReaderTheme(Color(0xFFFBFAF6), Color(0xFF1C1C1C), Color(0xFF9A6A12)),
     "Dark" to ReaderTheme(Color(0xFF141927), Color(0xFFE9E6DD), Color(0xFFE8B75A)),
     "Sepia" to ReaderTheme(Color(0xFFF4ECD8), Color(0xFF5B4636), Color(0xFF9A6A12)),
     "Coffee" to ReaderTheme(Color(0xFF2B1D14), Color(0xFFE3CFB4), Color(0xFFD9A25A)),
-    "Night" to ReaderTheme(Color(0xFF000000), Color(0xFFB4B4B4), Color(0xFFE8B75A)),
-    "Old map" to ReaderTheme(Color(0xFFD9BC8C), Color(0xFF3B2A18), Color(0xFF7A4A12), worn = Color(0xFF5E3F1C)))
+    "Night" to ReaderTheme(Color(0xFF000000), Color(0xFFB4B4B4), Color(0xFFE8B75A)))
 
-/** Paper colour, plus (for themes with `worn`) darkened edges and a couple of coffee-ring stains. */
-private fun DrawScope.paper(t: ReaderTheme) {
-    drawRect(t.bg)
-    val worn = t.worn ?: return
-    drawRect(Brush.radialGradient(listOf(Color.Transparent, Color.Transparent, worn.copy(alpha = 0.6f)), center = center, radius = maxOf(size.width, size.height) * 0.72f))
-    listOf(Triple(0.82f, 0.22f, 0.07f), Triple(0.14f, 0.78f, 0.05f)).forEach { (x, y, k) ->
-        val at = Offset(size.width * x, size.height * y)
-        drawCircle(worn.copy(alpha = 0.06f), size.width * k, at)
-        drawCircle(worn.copy(alpha = 0.2f), size.width * k, at, style = Stroke(size.width * 0.006f))
-    }
-    drawRect(worn.copy(alpha = 0.45f), style = Stroke(10f))
-}
+private fun DrawScope.paper(t: ReaderTheme) = drawRect(t.bg)

@@ -120,18 +120,7 @@ fun rich(body: String, cursor: Int = 0) = parse(body).let {
 fun display(r: Rich) = VisualTransformation { source ->
     val lines = source.text.split("\n")
     val bullets = mutableListOf<Int>()
-    val shown = buildAnnotatedString {
-        var at = 0
-        lines.forEachIndexed { n, line ->
-            val b = r.blocks.getOrElse(n) { 0 }
-            withStyle(paraFor(b)) {
-                if (b and 7 == 3) { bullets.add(at); append("• ") }
-                runs(line, at, r.mask, b and 7, b and DROP != 0)
-                if (n < lines.lastIndex) append('\u200B')
-            }
-            at += line.length + 1
-        }
-    }
+    val shown = buildAnnotatedString { styledLines(lines, r.mask, r.blocks) { bullets.add(it) } }
     TransformedText(shown, object : OffsetMapping {
         override fun originalToTransformed(offset: Int) = offset + 2 * bullets.count { it <= offset }
         override fun transformedToOriginal(offset: Int): Int {

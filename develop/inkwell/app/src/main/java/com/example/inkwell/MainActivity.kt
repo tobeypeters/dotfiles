@@ -226,6 +226,9 @@ fun Editor(name: String, onRename: (String) -> Unit, onClose: () -> Unit) {
     var tstate by remember(i, stamp) { mutableStateOf(rich(chapter.title)) }
     val tcurrent = if (tstate.body == chapter.title) tstate else rich(chapter.title)
     var menusOpen by remember { mutableIntStateOf(0) }
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    val keyboard by remember { derivedStateOf { ime.getBottom(density) > 0 } }
     var onTitle by remember { mutableStateOf(false) } // which field the formatting buttons act on
     val target = if (onTitle) tcurrent else current
     val words = remember(current.value.text) {
@@ -246,24 +249,28 @@ fun Editor(name: String, onRename: (String) -> Unit, onClose: () -> Unit) {
         }
         state = next
     }
-    fun change(v: TextFieldValue) = apply(current.edit(v), false)
+    fun change(v0: TextFieldValue) {
+        // With the keyboard hidden there's no typing, so drop the keyboard's word underline.
+        val v = if (keyboard) v0 else v0.copy(composition = null)
+        // Opening a popup menu can make the field report "deselected"; keep the selection so the menu can use it.
+        if (menusOpen > 0 && v.text == current.value.text && v.selection.collapsed && !current.value.selection.collapsed) return
+        apply(current.edit(v), false)
+    }
     fun applyTitle(next: Rich) {
         if (next.body != chapter.title) edit(chapter.copy(title = next.body))
         tstate = next
     }
-    fun changeTitle(v: TextFieldValue) = applyTitle(tcurrent.edit(v))
+    fun changeTitle(v0: TextFieldValue) {
+        val v = if (keyboard) v0 else v0.copy(composition = null)
+        if (menusOpen > 0 && v.text == tcurrent.value.text && v.selection.collapsed && !tcurrent.value.selection.collapsed) return
+        applyTitle(tcurrent.edit(v))
+    }
     fun commit(next: Rich) = if (onTitle) applyTitle(next) else apply(next)
     fun step(from: MutableList<String>, to: MutableList<String>) {
         val body = from.removeAt(from.lastIndex); to.add(chapter.body)
         state = rich(body, current.value.selection.start); edit(chapter.copy(body = body))
     }
     // Hiding the keyboard also drops focus, so it can't keep marking the word at the cursor.
-    val ime = WindowInsets.ime
-    val density = LocalDensity.current
-    val keyboard by remember { derivedStateOf { ime.getBottom(density) > 0 } } // only recompose when it opens or closes
-    val focusManager = LocalFocusManager.current
-    // Not while a popup menu is open: it holds the selection.
-    LaunchedEffect(keyboard) { if (!keyboard && menusOpen == 0) focusManager.clearFocus() }
     fun setDual(on: Boolean) { dual = on; prefs.edit().putBoolean("dual", on).apply() }
     fun dirty() = book != saved
     fun keep() { synchronized(Store.lock) { if (dirty()) store.keep(name, book, base) } }
