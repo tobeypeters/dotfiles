@@ -29,6 +29,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import kotlinx.coroutines.launch
 
 private class Page(val chapter: Int, val start: Int, val text: AnnotatedString, val image: String? = null)
@@ -51,8 +54,12 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val ink = MaterialTheme.colorScheme.onBackground
+    var themeIdx by remember { mutableIntStateOf(prefs.getInt("theme", 0)) } // 0 = follow the system
+    val theme = readerThemes[if (themeIdx == 0) (if (isSystemInDarkTheme()) 1 else 0) else themeIdx - 1].second
+    val ink = theme.text
+    val accent = theme.accent
     BackHandler(onBack = onClose)
+    Surface(Modifier.fillMaxSize().drawBehind { paper(theme) }, color = Color.Transparent, contentColor = ink) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val per = if (dual) 2 else 1
         val width = minOf(maxWidth / per - 64.dp, 640.dp)
@@ -156,9 +163,9 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
         }
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClose) { Text("←", fontSize = 26.sp) }
+                TextButton(onClose, colors = ButtonDefaults.textButtonColors(contentColor = accent)) { Text("←", fontSize = 26.sp) }
                 IconButton({ panel = true }) {
-                    val tint = MaterialTheme.colorScheme.onBackground
+                    val tint = ink
                     Canvas(Modifier.size(24.dp).semantics { contentDescription = "Chapters and bookmarks" }) {
                         val u = 1.dp.toPx()
                         listOf(5f, 12f, 19f).forEach { y ->
@@ -170,7 +177,7 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
                 Text(book.title.ifBlank { "Untitled" }, Modifier.weight(1f).padding(horizontal = 8.dp), fontFamily = FontFamily.Serif, fontSize = 18.sp, color = ink.copy(alpha = 0.55f),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
                 IconButton({ keep(if (marked) marks.filterNot { onView(it) }.toSet() else marks + "${shown.first().chapter}:${shown.first().start}") }) {
-                    val tint = if (marked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.4f)
+                    val tint = if (marked) accent else ink.copy(alpha = 0.4f)
                     Canvas(Modifier.size(18.dp, 24.dp).semantics { contentDescription = if (marked) "Remove bookmark" else "Add bookmark" }) {
                         val p = Path().apply { moveTo(0f, 0f); lineTo(this@Canvas.size.width, 0f); lineTo(this@Canvas.size.width, this@Canvas.size.height)
                             lineTo(this@Canvas.size.width / 2, this@Canvas.size.height * 0.7f); lineTo(0f, this@Canvas.size.height); close() }
@@ -191,6 +198,11 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
                             Text("$size")
                             TextButton({ resize(size + 1) }, enabled = size < 36) { Text("A+") }
                         }
+                        HorizontalDivider()
+                        Text("Theme", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontSize = 12.sp, color = Color.Gray)
+                        (listOf("System") + readerThemes.map { it.first }).forEachIndexed { n, name ->
+                            DropdownMenuItem({ Text(if (n == themeIdx) "✓ $name" else name) }, { themeIdx = n; prefs.edit().putInt("theme", n).apply() })
+                        }
                     }
                 }
             }
@@ -209,12 +221,12 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
             Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 @Composable fun arrow(label: String, enabled: Boolean, click: () -> Unit) =
                     Box(Modifier.size(44.dp, 36.dp).clip(RoundedCornerShape(6.dp)).clickable(enabled = enabled, onClick = click), contentAlignment = Alignment.Center) {
-                        Text(label, fontSize = 30.sp, color = if (enabled) MaterialTheme.colorScheme.primary else Color.Gray.copy(alpha = 0.4f))
+                        Text(label, fontSize = 30.sp, color = if (enabled) accent else Color.Gray.copy(alpha = 0.4f))
                     }
                 Text("Chapter ${shown.first().chapter + 1}", fontSize = 14.sp)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     arrow("‹", current > 0) { scope.launch { pager.animateScrollToPage(current - 1) } }
-                    LinearProgressIndicator({ last.toFloat() / pages.size }, Modifier.weight(1f))
+                    LinearProgressIndicator({ last.toFloat() / pages.size }, Modifier.weight(1f), color = accent, trackColor = ink.copy(alpha = 0.2f))
                     arrow("›", current < views.lastIndex) { scope.launch { pager.animateScrollToPage(current + 1) } }
                 }
                 Box {
@@ -232,4 +244,28 @@ fun Reader(book: Book, id: String, startChapter: Int, dual: Boolean, toggleDual:
             }
         }
     }
+    }
+}
+
+private class ReaderTheme(val bg: Color, val text: Color, val accent: Color, val worn: Color? = null)
+
+private val readerThemes = listOf(
+    "Light" to ReaderTheme(Color(0xFFFBFAF6), Color(0xFF1C1C1C), Color(0xFF9A6A12)),
+    "Dark" to ReaderTheme(Color(0xFF141927), Color(0xFFE9E6DD), Color(0xFFE8B75A)),
+    "Sepia" to ReaderTheme(Color(0xFFF4ECD8), Color(0xFF5B4636), Color(0xFF9A6A12)),
+    "Coffee" to ReaderTheme(Color(0xFF2B1D14), Color(0xFFE3CFB4), Color(0xFFD9A25A)),
+    "Night" to ReaderTheme(Color(0xFF000000), Color(0xFFB4B4B4), Color(0xFFE8B75A)),
+    "Old map" to ReaderTheme(Color(0xFFD9BC8C), Color(0xFF3B2A18), Color(0xFF7A4A12), worn = Color(0xFF5E3F1C)))
+
+/** Paper colour, plus (for themes with `worn`) darkened edges and a couple of coffee-ring stains. */
+private fun DrawScope.paper(t: ReaderTheme) {
+    drawRect(t.bg)
+    val worn = t.worn ?: return
+    drawRect(Brush.radialGradient(listOf(Color.Transparent, Color.Transparent, worn.copy(alpha = 0.6f)), center = center, radius = maxOf(size.width, size.height) * 0.72f))
+    listOf(Triple(0.82f, 0.22f, 0.07f), Triple(0.14f, 0.78f, 0.05f)).forEach { (x, y, k) ->
+        val at = Offset(size.width * x, size.height * y)
+        drawCircle(worn.copy(alpha = 0.06f), size.width * k, at)
+        drawCircle(worn.copy(alpha = 0.2f), size.width * k, at, style = Stroke(size.width * 0.006f))
+    }
+    drawRect(worn.copy(alpha = 0.45f), style = Stroke(10f))
 }
